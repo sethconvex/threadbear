@@ -2631,7 +2631,15 @@ export class Scheduler {
       rec.nextRunAt = rec.at;
       return;
     }
-    const t = nextRun(parseCron(rec.cron!), this.clock.now(), rec.timezone ?? this.zone());
+    let spec: ReturnType<typeof parseCron>;
+    try {
+      spec = parseCron(rec.cron!);
+    } catch (e) {
+      // The backend's row can hold the secret check's placeholder for a cron. A throw here is unhandled and restarts the runner.
+      this.log.warn("a schedule's cron can't be read, so it won't run again until it's set", { scheduleId: rec.id, error: String(e) });
+      return;
+    }
+    const t = nextRun(spec, this.clock.now(), rec.timezone ?? this.zone());
     if (t !== undefined) rec.nextRunAt = new Date(t).toISOString();
   }
 

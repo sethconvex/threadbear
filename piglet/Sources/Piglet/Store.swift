@@ -39,7 +39,7 @@ final class Store: ObservableObject {
     @Published var mediaPlays = UserDefaults.standard.bool(forKey: "mediaPlays") { didSet { if !sample { UserDefaults.standard.set(mediaPlays, forKey: "mediaPlays"); setMedia() } } }
     @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { if collapsed { picked = nil }; if !sample { UserDefaults.standard.set(collapsed, forKey: "collapsed") } } }
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
-    var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
+    var pointerInside = false { didSet { if pointerInside != oldValue { if pointerInside { client?.hurry() } else { refresh() } } } }
 
     var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty } }
 
@@ -98,6 +98,7 @@ final class Store: ObservableObject {
             client.onState = { [weak self] s in self?.connection = s; if s == .connected { self?.load() } }
             client.onNotification = { [weak self] in self?.hear($0, $1) }
             client.start()
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak client] _ in MainActor.assumeIsolated { client?.hurry() } }
         } else {
             connection = .connected
             threads = Dictionary(uniqueKeysWithValues: Samples.threads.map { ($0.id, $0) })

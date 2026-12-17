@@ -61,4 +61,16 @@ wss.on('connection', (ws) => {
     send({ id, result: {} });
   });
 });
+// Next port up: the first two connections stall, one before the challenge and one after the proof, as a busy runner's do.
+let stalled = 0;
+const slow = new WebSocketServer({ host: '127.0.0.1', port: channel.port + 1 });
+slow.on('connection', (ws) => {
+  const nth = ++stalled, nonce = newNonce(), there = { ...channel, port: channel.port + 1 };
+  if (nth === 1) return;
+  ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'auth.challenge', params: { version: 1, nonce, port: there.port } }));
+  ws.once('message', (raw) => {
+    const { id, params: p } = JSON.parse(raw);
+    if (nth > 2) ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: { proof: authProof(KEY, 'runner', nonce, p.nonce, there) } }));
+  });
+});
 console.log('ready');

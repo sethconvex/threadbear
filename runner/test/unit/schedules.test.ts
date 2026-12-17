@@ -132,6 +132,25 @@ test('schedule history keeps distinct outcomes across restarts, separate from th
   } finally { restarted.stop(); }
 });
 
+test('a schedule whose stored cron was held back runs once, then stops without taking the runner down', async () => {
+  const h = makeHarness();
+  const backend = fakeBackend(h.clock, [LAPTOP]);
+  const sched = backendScheduler(h);
+  try {
+    await sched.attach(backend.for('primary', LAPTOP.id));
+    await tick();
+    const sc = await sched.create({ text: 'Check', cron: '@hourly', accountId: 'claude-3' });
+    backend.rows.get(sc.id)!.cron = '[held back: the secret check failed]';
+    backend.push();
+    await tick();
+    h.clock.advance(61 * MIN);
+    await tick(12);
+    const after = sched.list().find((s) => s.id === sc.id)!;
+    assert.ok(after.lastRun);
+    assert.equal(after.nextRunAt, undefined);
+  } finally { sched.stop(); }
+});
+
 test('schedule history retains the newest 100 observed results, and never follows a reused id', async () => {
   const h = makeHarness();
   fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { scheduleRunLog: true } }));

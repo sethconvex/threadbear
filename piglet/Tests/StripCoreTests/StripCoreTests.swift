@@ -100,6 +100,16 @@ final class StripCoreTests: XCTestCase {
         client.stop()
     }
 
+    @MainActor
+    func testTriesAgainAfterARunnerThatStalls() async throws {
+        let client = RunnerClient(port: try fakePort() + 1, patience: 1) { "made-up-test-key" }
+        client.start()
+        defer { client.stop() }
+        for _ in 0..<50 { if case .down = client.state { break }; try await Task.sleep(for: .milliseconds(50)) }
+        do { try await client.call("threads.list"); XCTFail("the stalled server has no answers") } catch { XCTAssertEqual(error as? RunnerError, .noAnswer) }
+        XCTAssertEqual(client.state, .connected)
+    }
+
     private func approval(_ name: String, _ input: [String: Any], options: [String] = ["allow", "deny"]) throws -> Approval {
         let card = try XCTUnwrap(Card(event: ["type": "approval.requested", "approvalId": "a", "name": name, "title": "t", "input": input, "options": options]))
         guard case .approval(let a) = card.kind else { XCTFail("not an approval"); throw XCTSkip() }
