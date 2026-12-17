@@ -37,7 +37,7 @@ const KNOWN: Record<string, { everywhere: true } | { linux: string; files: strin
   '/usr/bin/sandbox-exec': { linux: 'behind a darwin check in sandbox-ready.ts; a failed sample counts as not stuck in frozen-cli.ts', files: ['frozen-cli.ts', 'sandbox-ready.ts'] },
   '/usr/bin/true': { linux: 'behind a darwin check in sandbox-ready.ts', files: ['sandbox-ready.ts'] },
   '/usr/bin/sample': { linux: "a failed sample counts as not stuck", files: ['frozen-cli.ts'] },
-  '/usr/bin/open': { linux: "rejects with Couldn't open; a runner's screen is Mac only (ScreenManager.supported)", files: ['runner.ts', 'screen.ts'] },
+  '/usr/bin/open': { linux: "rejects with Couldn't open; a runner's screen is Mac only (ScreenManager.supported); Piglet is behind a darwin check", files: ['runner.ts', 'screen.ts', 'piglet.ts'] },
   '/usr/bin/nice': { everywhere: true },
   '/usr/sbin/taskpolicy': { linux: 'behind a darwin check: the secret check is Mac only, and inBackground skips it off a Mac', files: ['secret-check.ts', 'background.ts'] },
   '/usr/bin/xcrun': { linux: 'behind a darwin check: the secret check is Mac only', files: ['secret-check.ts'] },
