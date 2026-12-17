@@ -56,6 +56,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
     public var asks: [Ask] = []
     public var asksSeq: Int?
     public var lastSeq = 0
+    public var lastSeenSeq = 0
     public var asksAfterJobs = false
     public var pendingReviews = 0
     public var projects: [String] = []
@@ -78,6 +79,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         asks = (d["asks"] as? [Any] ?? []).compactMap(Ask.init)
         asksSeq = d["asksSeq"] as? Int
         lastSeq = d["lastSeq"] as? Int ?? 0
+        lastSeenSeq = d["lastSeenSeq"] as? Int ?? lastSeq
         asksAfterJobs = d["asksAfterJobs"] as? Bool ?? false
         pendingReviews = d["pendingReviews"] as? Int ?? 0
         projects = (d["projects"] as? [[String: Any]] ?? []).compactMap { $0["title"] as? String }.filter { !$0.isEmpty }
@@ -110,7 +112,20 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         return needsYou || pendingReviews > 0 || (needs == "you" && (asks.isEmpty || !openAsks.isEmpty))
     }
 
+    /// The runner doesn't count a finished thread with nothing to ask as wanting you, even unread.
+    public var hasNews: Bool { !archived && waitState == "done" && needs == "nothing" && lastSeq > lastSeenSeq }
+    public var isQuiet: Bool { !archived && waitState == "done" && !hasNews }
+    public var inInbox: Bool { wantsYou() || hasNews || isQuiet }
+
+    /// What the row says: the question, or what came of the work. The runner cuts a preview at 140
+    /// characters and adds an ellipsis, and half a sentence is worse than the title.
+    public var news: String? {
+        let words = kind == .ask ? question : kind == .finished && !isQuiet ? preview : ""
+        return words.isEmpty || words.hasSuffix("…") || words == title ? nil : words
+    }
+
     public var kind: Kind {
+        if waitState == "done" { return .finished }
         if status == "waiting" || waitState == "card" { return .card }
         if waitState == "review" || pendingReviews > 0 { return .review }
         if waitState == "limit" { return .limit }
@@ -136,7 +151,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         kind == .ask && asks.count == 1 ? openAsks[0].options : []
     }
 
-    var urgency: Int { kind == .card || kind == .review ? 0 : kind == .finished ? 2 : 1 }
+    var urgency: Int { isQuiet ? 3 : kind == .card || kind == .review ? 0 : kind == .finished ? 2 : 1 }
 
     public static func inOrder(_ a: ThreadRow, _ b: ThreadRow) -> Bool {
         (a.urgency, b.lastActivityAt, a.id) < (b.urgency, a.lastActivityAt, b.id)

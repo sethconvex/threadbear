@@ -265,22 +265,30 @@ final class StripCoreTests: XCTestCase {
         XCTAssertEqual(Transcript.title(of: t.text()), "Zoom call")
     }
 
-    func testDismissedCardReturnsForANewAsk() {
-        var row = ThreadRow(id: "a", title: "A")
-        row.waitState = "needsYou"; row.needs = "you"; row.asks = [Ask(action: "Which?")]; row.asksSeq = 5; row.lastSeq = 6
-        var d = Dismissed()
-        XCTAssertFalse(d.hides(row, cardId: nil))
-        d.add(row, cardId: nil)
-        row.lastSeq = 9
-        XCTAssertTrue(Dismissed(d.marks).hides(row, cardId: nil))
-        row.asksSeq = 12
-        XCTAssertFalse(d.hides(row, cardId: nil))
-        row.status = "waiting"; row.waitState = "card"
-        XCTAssertFalse(d.hides(row, cardId: "c1"))
-        d.add(row, cardId: "c1")
-        row.lastSeq = 20
-        XCTAssertTrue(d.hides(row, cardId: "c1"))
-        XCTAssertTrue(d.hides(row, cardId: nil))
-        XCTAssertFalse(d.hides(row, cardId: "c2"))
+    func testTheRestOfTheInbox() throws {
+        func row(_ id: String, _ more: [String: Any]) throws -> ThreadRow { try XCTUnwrap(ThreadRow(["id": id, "title": "T", "status": "idle", "waitState": "done", "needs": "nothing", "lastSeq": 9].merging(more) { $1 })) }
+        let news = try row("n", ["lastSeenSeq": 4, "preview": "The uploader works again", "lastActivityAt": "1"])
+        let read = try row("r", ["lastSeenSeq": 9, "preview": "Old", "lastActivityAt": "9"])
+        XCTAssertTrue(news.hasNews); XCTAssertFalse(news.isQuiet); XCTAssertEqual(news.news, "The uploader works again")
+        XCTAssertTrue(read.isQuiet); XCTAssertNil(read.news); XCTAssertEqual(read.kind, .finished)
+        XCTAssertNil(try row("c", ["lastSeenSeq": 4, "preview": "Cut in the mid…"]).news)
+        XCTAssertFalse(try row("a", ["lastSeenSeq": 4, "archivedAt": "2026-12-16T00:00:00Z"]).inInbox)
+        XCTAssertFalse(try row("w", ["waitState": "working", "lastSeenSeq": 4]).inInbox)
+        XCTAssertEqual([read, news].sorted(by: ThreadRow.inOrder).map(\.id), ["n", "r"])
+    }
+
+    func testEachQuestionKeepsItsAnswer() {
+        func ask(_ seq: Int, _ text: String, _ more: [String: Any] = [:]) -> [String: Any] { ["type": "user.message", "seq": seq, "text": text].merging(more) { $1 } }
+        func said(_ seq: Int, _ text: String) -> [[String: Any]] { [["type": "assistant.text", "turnId": "\(seq)", "text": text, "final": true], ["type": "turn.completed", "seq": seq, "turnId": "\(seq)"]] }
+        let failed: [String: Any] = ["type": "turn.completed", "seq": 5, "turnId": "x", "outcome": "failed"]
+        let log = [ask(1, "old", ["turnId": "2"])] + said(2, "Old.") + [ask(3, "one [Picture 1]", ["turnId": "x"]), ask(4, "two", ["turnId": "8"]), ["type": "assistant.text", "turnId": "x", "text": "You’ve hit your limit"], failed, ask(6, "Carry on", ["origin": "runner"])] + said(8, "Both done. More.") + said(10, "Landed.")
+        let all = Exchange.waiting(in: log, seenSeq: 10)
+        XCTAssertEqual(all.map(\.asked), [["one", "two"], []])
+        XCTAssertEqual(all.map(\.gist), ["Both done.", "Landed."])
+        XCTAssertEqual(Exchange.waiting(in: log, seenSeq: 0).count, 3)
+        let queued = [ask(1, "a", ["turnId": "4"]), ask(2, "b", ["turnId": "6"]), ask(3, "c", ["turnId": "8"])] + said(4, "A.") + said(6, "B.") + said(8, "C.")
+        XCTAssertEqual(Exchange.waiting(in: queued, seenSeq: 8).map { $0.asked + [$0.gist] }, [["a", "A."], ["b", "B."], ["c", "C."]])
+        XCTAssertEqual(Exchange.waiting(in: log + [ask(11, "next")], seenSeq: 10).map(\.gist), ["Landed."])
+        XCTAssertEqual(Exchange.waiting(in: log + [ask(11, "next")], seenSeq: 2).map(\.gist), ["Both done.", "Landed."])
     }
 }

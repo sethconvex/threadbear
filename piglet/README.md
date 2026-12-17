@@ -4,7 +4,7 @@ A thread stops and asks which layout to land. Piglet, a small strip that floats 
 
 Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applications` and opens it. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
 
-A thread that has finished, with a reply you haven't read, gets a blue row below the ones that need you. Click it to read the reply, tap one of the follow-ups it suggests, or hold the mic to write back. "Got it" marks it read, as opening it in Threadbear does.
+A thread that has finished with something you haven't read gets a blue row that says what came of it. Open it to see every answer since you last spoke, each under the message of yours it answers, so a later reply never buries an earlier one. Messages you send while an agent is still working often get one reply between them, and Piglet lists them together above it. Tap a follow-up the thread suggests, or hold the mic to write back.
 
 Pictures in a finished reply show in the card. Click one to open it in Preview.
 
@@ -14,9 +14,11 @@ Join opens a meeting in the Chrome profile signed in to that event's calendar ac
 
 Open the day with the arrow on the meeting row to see Decline beside each invitation. The organizer is told after two seconds, unless you press Undo. For a repeating meeting it declines that one only. macOS has no public way to answer an invitation, so Piglet sets the same value Calendar does; if a macOS update removes it, Decline opens the event in Calendar instead.
 
-An answer waits two seconds before it sends, with an Undo button. Later and Archive take effect at once.
+An answer waits two seconds before it sends, with an Undo button.
 
-The ✕ on a card dismisses it from Piglet without sending anything. The thread still waits in Threadbear, and its card returns to Piglet if it asks something new. Right-click Piglet to bring dismissed cards back.
+The ✕ means "not now", and sends nothing to the thread. One that needs you goes away until 9:00am tomorrow, in Threadbear too; the note that says so has an Undo button. A finished one is marked read.
+
+"Earlier" holds the rest of the inbox: threads you have already read. Click one to read its last reply, or hold its mic to carry on with it.
 
 A message to a thread stopped on a permission card declines the card, so Piglet gives those threads no mic, only Open.
 

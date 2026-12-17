@@ -18,7 +18,9 @@ final class Store: ObservableObject {
     @Published private(set) var talk: Talk?
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var flash: String?
-    @Published var picked: String?
+    @Published var picked: String? { didSet { if picked != oldValue { fetchReplies() } } }
+    @Published var restOpen = false { didSet { fetchReplies() } }
+    @Published private(set) var undoFlash: (() -> Void)?
     @Published var pillHovered = false
     @Published private(set) var started: String?
     @Published var meetingFirst = false
@@ -37,7 +39,6 @@ final class Store: ObservableObject {
 
     private var threads: [String: ThreadRow] = [:]
     private var answered: Set<String> = []
-    @Published private(set) var dismissed = Dismissed() { didSet { if !sample { UserDefaults.standard.set(dismissed.marks, forKey: "dismissed") } } }
     private var client: RunnerClient?
     private var heldSince = Date.distantPast
     private enum Outgoing { case message(Answer), card(CardReply), thread(String) }
@@ -47,30 +48,31 @@ final class Store: ObservableObject {
     @Published private var cards: [String: CardLog] = [:]
     @Published private(set) var picks: [String: [Int: [String]]] = [:]
     @Published private(set) var unfolded: Set<String> = []
-    @Published private(set) var replies: [String: Reply] = [:]
+    @Published private(set) var answers: [String: [Exchange]] = [:]
+    @Published private var openAnswer: [String: Int?] = [:]
     private var replyAsked: [String: Int] = [:]
     private var fetching: Set<String> = []
     private var stale: Set<String> = []
     private var pending: Task<Void, Never>?
     private var clock: Timer?
 
-    static let maxRows = 6
+    static let maxRows = 6, maxRest = 8
     static let newThread = "new"
     var newTalk: Phase? { talk?.threadId == Self.newThread ? talk?.phase : nil }
     var canStart: Bool { connection == .connected }
     var needing: [ThreadRow] { rows.filter { $0.kind != .finished } }
-    var finished: [ThreadRow] { rows.filter { $0.kind == .finished } }
-    var shown: [ThreadRow] {
+    var finished: [ThreadRow] { rows.filter { $0.kind == .finished && !$0.isQuiet } }
+    var rest: [ThreadRow] { let first = Set(shownFirst.map(\.id)); return rows.filter { !first.contains($0.id) } }
+    var shown: [ThreadRow] { shownFirst + (restOpen ? rest.prefix(Self.maxRest) : []) }
+    var shownFirst: [ThreadRow] {
         let first = needing.prefix(Self.maxRows)
         return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
     }
-    var hiddenCount: Int { rows.count - shown.count }
     var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first { $0.kind != .finished }?.id) }
 
     init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
         sample = client == nil
-        if client != nil, !testing { dismissed = Dismissed(UserDefaults.standard.dictionary(forKey: "dismissed") as? [String: String] ?? [:]) }
         calendar = CalendarSource(live: liveCalendar)
         calls = CallNotes(live: client != nil && !testing)
         if !sample, !testing { setMedia() }
@@ -89,7 +91,7 @@ final class Store: ObservableObject {
             connection = .connected
             threads = Dictionary(uniqueKeysWithValues: Samples.threads.map { ($0.id, $0) })
             cards = Samples.cards
-            replies = Samples.replies
+            answers = Samples.answers
             refresh()
         }
         clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards() } }
@@ -119,10 +121,10 @@ final class Store: ObservableObject {
             let isNew = row.wantsYou() && threads[row.id]?.wantsYou() != true
             threads[row.id] = row
             if row.kind == .card { fetch(row.id) } else { cards[row.id] = nil }
-            if !row.wantsYou() { answered.remove(row.id); errors[row.id] = nil; if row.archived || !dismissed.hides(row, cardId: nil) { dismissed.forget(row.id) } }
+            if !row.wantsYou(), !row.hasNews { answered.remove(row.id); errors[row.id] = nil }
             if isNew, row.kind != .finished, !answered.contains(row.id), collapsed { collapsed = false }
         case "thread.deleted":
-            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; replies[id] = nil; replyAsked[id] = nil; dismissed.forget(id) }
+            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; answers[id] = nil; openAnswer[id] = nil; replyAsked[id] = nil }
         default: return
         }
         refresh()
@@ -134,12 +136,12 @@ final class Store: ObservableObject {
 
     private func fetchReplies() {
         guard let client, connection == .connected else { return }
-        for row in shown where row.kind == .finished && replyAsked[row.id] != row.lastSeq {
+        for row in shown where (row.kind == .finished && !row.isQuiet || row.id == openId) && row.kind != .card && replyAsked[row.id] != row.lastSeq {
             replyAsked[row.id] = row.lastSeq
             Task {
                 do {
-                    let events = try await client.call("threads.events", ["threadId": row.id, "limit": 300])["events"] as? [[String: Any]] ?? []
-                    if replyAsked[row.id] == row.lastSeq { replies[row.id] = Reply(events: events) }
+                    let events = try await client.call("threads.events", ["threadId": row.id, "limit": 600])["events"] as? [[String: Any]] ?? []
+                    if replyAsked[row.id] == row.lastSeq { answers[row.id] = Exchange.waiting(in: events, seenSeq: row.lastSeenSeq) }
                 } catch {
                     try? await Task.sleep(for: .seconds(15))
                     if replyAsked[row.id] == row.lastSeq { replyAsked[row.id] = nil }
@@ -148,7 +150,15 @@ final class Store: ObservableObject {
         }
     }
 
-    func gotIt(_ row: ThreadRow) {
+    func dismiss(_ row: ThreadRow) { row.kind == .finished ? gotIt(row) : later(row) }
+
+    func isOpen(_ e: Exchange, _ row: ThreadRow) -> Bool {
+        if let chosen = openAnswer[row.id] { return chosen == e.id }
+        return row.kind == .finished && e.id == answers[row.id]?.last?.id
+    }
+    func toggle(_ e: Exchange, _ row: ThreadRow) { openAnswer[row.id] = .some(isOpen(e, row) ? nil : e.id) }
+
+    private func gotIt(_ row: ThreadRow) {
         if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
         hide(row.id); refresh()
         guard let client else { return }
@@ -191,7 +201,7 @@ final class Store: ObservableObject {
                         if page.count < size { break }
                     }
                 }
-                if threads[id]?.kind == .card, cards[id] != log { cards[id] = log; refresh() }
+                if threads[id]?.kind == .card, cards[id] != log { cards[id] = log }
             } catch {}
         }
     }
@@ -214,7 +224,7 @@ final class Store: ObservableObject {
     }
 
     func refresh() {
-        let target = threads.values.filter { $0.id == talk?.threadId || ($0.wantsYou() && !answered.contains($0.id) && !dismissed.hides($0, cardId: cards[$0.id]?.open.first?.id)) }.sorted(by: ThreadRow.inOrder)
+        let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
         if next != rows { rows = next }
         fetchReplies()
@@ -372,21 +382,20 @@ final class Store: ObservableObject {
         Task { try? await Task.sleep(for: .seconds(60)); answered.remove(id); refresh() }
     }
 
-    func later(_ row: ThreadRow) {
+    private func later(_ row: ThreadRow) {
         let morning = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: Date().addingTimeInterval(86_400))!
         change(row, ["snoozedUntil": ISO8601DateFormatter().string(from: morning)], said: "Back tomorrow at 9:00am")
     }
-    func dismiss(_ row: ThreadRow) {
-        if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
-        dismissed.add(row, cardId: card(row)?.id)
-        refresh(); say("Dismissed. Right-click Piglet to bring it back")
-    }
-    func bringBack() { dismissed.clear(); collapsed = false; refresh() }
     func archive(_ row: ThreadRow) { change(row, ["archived": true], said: "Archived “\(row.title)”") }
 
     private func change(_ row: ThreadRow, _ fields: [String: Any], said: String) {
         if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
-        hide(row.id); refresh(); say(said)
+        hide(row.id); refresh()
+        say(said) { [weak self] in
+            self?.answered.remove(row.id); self?.refresh()
+            guard let client = self?.client else { return }
+            Task { do { try await client.call("threads.update", fields.mapValues { $0 is Bool ? false : NSNull() as Any }.merging(["threadId": row.id]) { $1 }) } catch { self?.say(error.localizedDescription) } }
+        }
         guard let client else { return }
         Task {
             do { try await client.call("threads.update", fields.merging(["threadId": row.id]) { $1 }) }
@@ -410,22 +419,32 @@ final class Store: ObservableObject {
         NSWorkspace.shared.openApplication(at: app, configuration: .init())
     }
 
-    func say(_ words: String) {
-        flash = words
-        Task { try? await Task.sleep(for: .seconds(4)); if flash == words { flash = nil } }
+    func say(_ words: String, undo: (() -> Void)? = nil) {
+        flash = words; undoFlash = undo
+        Task { try? await Task.sleep(for: .seconds(undo == nil ? 4 : 8)); if flash == words { flash = nil; undoFlash = nil } }
     }
+    func takeBack() { let undo = undoFlash; flash = nil; undoFlash = nil; undo?() }
 
     func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
-    func poseReply(_ id: String, _ text: String) { replies[id] = Reply(events: [["type": "assistant.text", "text": text]]) }
+    func poseReply(_ id: String, _ text: String) { answers[id] = Exchange.waiting(in: [["type": "assistant.text", "text": text], ["type": "turn.completed", "seq": 1]], seenSeq: 0) }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
         self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen
     }
 }
 
 enum Samples {
-    static var replies: [String: Reply] {
+    static var answers: [String: [Exchange]] {
         let text = "The uploader now tries **five times** before it gives up, and [the tests pass](https://example.com/run).\n\n- **Retries:** it waits a little longer each time.\n- **Not tested:** a connection that drops halfway through a large file.\n- **Where it is:** on main, not deployed.\n\nThe old limit of three came from a setting nobody had changed since the first version. I left the setting in place so you can lower it again.\n\nDeploying takes about five minutes."
-        return ["s5": Reply(events: [["type": "assistant.text", "text": text, "turnId": "u"], ["type": "turn.completed", "turnId": "u", "next": ["Deploy the uploader fix to production", "Test a connection that drops halfway"]]])!]
+        func ask(_ seq: Int, _ turn: String, _ words: String) -> [String: Any] { ["type": "user.message", "seq": seq, "turnId": turn, "text": words] }
+        func said(_ seq: Int, _ turn: String, _ words: String, _ next: [String] = []) -> [[String: Any]] {
+            [["type": "assistant.text", "text": words, "turnId": turn], ["type": "turn.completed", "seq": seq, "turnId": turn, "next": next]]
+        }
+        let one = [ask(1, "u", "Why does the uploader give up?")] + said(3, "u", text, ["Deploy the uploader fix to production", "Test a connection that drops halfway"])
+        let three = [ask(1, "a", "How many people signed up this week?"), ask(2, "b", "Where did they come from?"), ask(3, "c", "Is the docs page slow?")]
+            + said(5, "a", "**412 people** signed up, against 309 last week. The busiest day was Tuesday.")
+            + said(7, "b", "Most came from the docs page (58%), then search (27%). The rest followed links from other sites.")
+            + said(9, "c", "It loads in **1.9 seconds**, and most of that is one large picture at the top. Shrinking it would save about a second.", ["Shrink the picture at the top of the docs page"])
+        return ["s5": Exchange.waiting(in: one, seenSeq: 0), "s7": Exchange.waiting(in: three, seenSeq: 9)]
     }
     static var cards: [String: CardLog] {
         let command: [String: Any] = ["type": "approval.requested", "approvalId": "c1", "name": "Bash", "title": "Run a command", "reason": "This deletes files outside the project folder.",
@@ -445,12 +464,20 @@ enum Samples {
             t.waitState = status == "running" ? "working" : status == "waiting" ? "card" : "needsYou"
             return t
         }
+        func done(_ id: String, _ title: String, _ project: String, _ said: String, unread: Bool, _ at: String) -> ThreadRow {
+            var t = make(id, title, project, "idle", asks: [], at)
+            t.waitState = "done"; t.needs = "nothing"; t.preview = said; t.lastSeq = 2; t.lastSeenSeq = unread ? 1 : 2
+            return t
+        }
         return [
             make("s1", "Share sheet layout", "Sample project", "idle", asks: [Ask(action: "Which share sheet layout should I land?", options: ["Grid", "List", "Cards"], suggested: 0, notes: ["Shows six at once", "Keeps long names readable", ""], links: [AskLink(title: "See the mockups", url: "https://example.com/mockups")])], "5"),
             make("s2", "Ship the beta", "Sample app", "idle", asks: [Ask(action: "Who gets the beta first?"), Ask(action: "Send it today?", options: ["Yes", "No"])], "4"),
             make("s3", "Upload retries", "Sample uploader", "waiting", asks: [], "3"),
             make("s4", "Release notes", "Sample site", "running", asks: [], "2"),
             make("s5", "Uploader gives up too early", "Sample uploader", "idle", asks: [], "1"),
+            done("s7", "Weekly numbers", "Sample site", "Sign-ups were up by a third, mostly from the docs page", unread: true, "0"),
+            done("s6", "Rename the settings page", "Sample app", "The page is now called Preferences", unread: false, "0"),
+            done("s8", "Faster image loading", "Sample site", "Images load in half the time", unread: false, "0"),
         ]
     }
 }

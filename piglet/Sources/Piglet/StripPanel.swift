@@ -115,7 +115,6 @@ final class StripPanel: NSPanel {
     private func menu(_ e: NSEvent) {
         let m = NSMenu()
         m.addItem(withTitle: "Open Threadbear", action: #selector(openApp), keyEquivalent: "").target = self
-        if !store.dismissed.isEmpty { m.addItem(withTitle: "Bring Back Dismissed Cards", action: #selector(bringBack), keyEquivalent: "").target = self }
         let c = m.addItem(withTitle: "Show Calendar", action: #selector(toggleCalendar), keyEquivalent: "")
         c.target = self; c.state = store.calendarHidden ? .off : .on
         let n = m.addItem(withTitle: "Offer to Take Notes on Calls", action: #selector(toggleCalls), keyEquivalent: "")
@@ -130,7 +129,6 @@ final class StripPanel: NSPanel {
         m.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
         m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
-    @objc private func bringBack() { store.bringBack() }
     @objc private func openLog() { NSWorkspace.shared.open(Updater.log) }
     @objc private func toggleCalls() { store.calls.off.toggle() }
     @objc private func toggleMedia() { store.mediaPlays.toggle() }

@@ -48,19 +48,27 @@ struct StripView: View {
             CallCard(store: store, calls: store.calls)
             if !store.collapsed {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
-                ForEach(store.shown) { row in
-                    if row.id == store.openId, row.kind == .finished { FinishedCard(store: store, row: row) }
-                    else if row.id == store.openId { CardView(store: store, row: row) } else { RowView(store: store, row: row) }
-                }
-                if store.hiddenCount > 0 {
-                    Button { store.open(nil) } label: { Text("\(store.hiddenCount) more in Threadbear").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).padding(.horizontal, 12).frame(height: 26) }
-                        .buttonStyle(.plain).pill("more", radius: 13)
-                }
+                ForEach(store.shownFirst) { thread($0) }
                 if !store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
+                if !store.rest.isEmpty {
+                    Button { store.restOpen.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text(store.restOpen ? "Earlier" : "\(store.rest.count) earlier").font(Ink.font(12, .semibold))
+                            Image(systemName: store.restOpen ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold))
+                        }.foregroundStyle(Ink.quiet).padding(.horizontal, 12).frame(height: 26).contentShape(Rectangle())
+                    }.buttonStyle(.plain).pill("more", radius: 13)
+                    if store.restOpen {
+                        ForEach(store.rest.prefix(Store.maxRest)) { thread($0) }
+                        if store.rest.count > Store.maxRest { Quiet("\(store.rest.count - Store.maxRest) older in Threadbear") { store.open(nil) }.padding(.horizontal, 12).pill("older", radius: 13) }
+                    }
+                }
             }
             if let flash = store.flash {
-                Text(flash).font(Ink.font(12, .semibold)).foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 12).padding(.vertical, 6).pill("flash", radius: 13)
+                HStack(spacing: 8) {
+                    Text(flash).font(Ink.font(12, .semibold)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+                    if store.undoFlash != nil { Word("Undo", .quiet) { store.takeBack() } }
+                }
+                .padding(.leading, 12).padding(.trailing, store.undoFlash == nil ? 12 : 4).padding(.vertical, store.undoFlash == nil ? 6 : 4).pill("flash", radius: 14)
             }
         }
         .padding(8)
@@ -68,6 +76,11 @@ struct StripView: View {
         .fixedSize()
         .coordinateSpace(name: "strip")
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private func thread(_ row: ThreadRow) -> some View {
+        if row.id == store.openId, row.kind == .finished { FinishedCard(store: store, row: row) }
+        else if row.id == store.openId { CardView(store: store, row: row) } else { RowView(store: store, row: row) }
     }
 }
 
@@ -153,16 +166,34 @@ private struct Mic: View {
 private struct RowView: View {
     @ObservedObject var store: Store
     let row: ThreadRow
+    private var news: String? { row.news ?? store.card(row)?.headline }
     var body: some View {
         HStack(spacing: 7) {
-            Badge(row: row)
             Button { store.picked = row.id } label: {
-                Text(row.title).font(Ink.font(13, .bold)).foregroundStyle(.white).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 7) {
+                    Badge(row: row).opacity(row.isQuiet ? 0.6 : 1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        if news != nil { Text((store.answers[row.id]?.count ?? 0) > 1 ? "\(row.title) · \(store.answers[row.id]!.count) answers" : row.title).font(Ink.font(11, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true) }
+                        Text(CardView.plain(news ?? row.title)).font(Ink.font(13, row.isQuiet ? .semibold : .bold)).foregroundStyle(.white.opacity(row.isQuiet ? 0.7 : 1)).fixedSize(horizontal: false, vertical: true)
+                    }.multilineTextAlignment(.leading)
+                }.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            if row.kind == .finished { GotIt { store.gotIt(row) } }
-            if store.canTalk(row) { Mic(id: row.id, live: false) } else { Word("Open", .quiet) { store.open(row.id) } }
+            if store.canTalk(row) { Mic(id: row.id, live: false) }
+            if !row.isQuiet { Dismiss(row: row) { store.dismiss(row) } }
         }
-        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4).pill(row.id, edge: row.kind == .finished ? Ink.sky.opacity(0.7) : .white.opacity(0.1))
+        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4)
+        .pill(row.id, edge: row.isQuiet ? .white.opacity(0.1) : row.kind == .finished ? Ink.sky.opacity(0.7) : Ink.orange.opacity(0.7))
+    }
+}
+
+private struct Dismiss: View {
+    let row: ThreadRow
+    let action: () -> Void
+    private var words: String { row.kind == .finished ? "Mark read" : "Not now: back tomorrow at 9:00am" }
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 22, height: 22).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(words).accessibilityLabel(words)
     }
 }
 
@@ -200,9 +231,7 @@ private struct CardView: View {
                     .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
                 if canDismiss {
                     Spacer(minLength: 0)
-                    Button { store.dismiss(row) } label: {
-                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 26, height: 26).contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("Dismiss without answering").accessibilityLabel("Dismiss without answering")
+                    Dismiss(row: row) { store.dismiss(row) }
                 }
             }
             Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
@@ -217,6 +246,7 @@ private struct CardView: View {
             if row.kind != .card, row.openAsks.count > 1 {
                 Text("And \(row.openAsks.count - 1) more question\(row.openAsks.count > 2 ? "s" : "")").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
+            if row.kind != .card, let exchanges = store.answers[row.id], !exchanges.isEmpty { Answers(store: store, row: row, exchanges: exchanges) }
             if let card, case .approval(let a) = card.kind { ApprovalBody(store: store, card: card, approval: a) }
             if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else { answers }
             if let why = store.errors[row.id] {
@@ -224,7 +254,6 @@ private struct CardView: View {
             }
             HStack(spacing: 16) {
                 if phase != nil || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
-                Quiet("Later") { store.later(row) }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
                 if store.canTalk(row), micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
@@ -283,24 +312,15 @@ private struct NewThreadCard: View {
     }
 }
 
-private struct GotIt: View {
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.sky)
-                .frame(width: 22, height: 22).background(Circle().fill(Color.white.opacity(0.12))).contentShape(Circle())
-        }.buttonStyle(.plain).help("Got it").accessibilityLabel("Got it")
-    }
-}
-
 private struct FinishedCard: View {
     @ObservedObject var store: Store
     let row: ThreadRow
     private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
 
     var body: some View {
-        let reply = store.replies[row.id]
+        let exchanges = store.answers[row.id] ?? []
         VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 7) {
             Button { store.picked = nil } label: {
                 HStack(spacing: 7) {
                     Badge(row: row)
@@ -308,10 +328,13 @@ private struct FinishedCard: View {
                         .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("Fold")
-            if let reply { answer(reply) } else {
-                Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if !row.isQuiet { Dismiss(row: row) { store.dismiss(row) } }
             }
-            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if let next = reply?.next, !next.isEmpty {
+            if exchanges.isEmpty {
+                Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
+            } else { Answers(store: store, row: row, exchanges: exchanges) }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if let next = exchanges.last?.reply.next, !next.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Do next").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet)
                     ForEach(next, id: \.self) { words in
@@ -321,22 +344,50 @@ private struct FinishedCard: View {
             }
             if let why = store.errors[row.id] { Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true) }
             HStack(spacing: 16) {
-                Word("Got it", .main) { store.gotIt(row) }
                 Quiet("Open") { store.open(row.id) }
-                Quiet("Later") { store.later(row) }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
                 if micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
             }
         }
         .padding(13).frame(width: 400, alignment: .leading)
-        .pill(row.id, radius: 18, edge: Ink.sky, width: 2)
+        .pill(row.id, radius: 18, edge: row.isQuiet ? .white.opacity(0.25) : Ink.sky, width: 2)
     }
 
     private var micWorks: Bool {
         switch phase {
         case nil, .listening, .failed, .sent: return true
         default: return false
+        }
+    }
+}
+
+private struct Answers: View {
+    @ObservedObject var store: Store
+    let row: ThreadRow
+    let exchanges: [Exchange]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(exchanges) { e in
+                let open = store.isOpen(e, row)
+                VStack(alignment: .leading, spacing: 5) {
+                    Button { store.toggle(e, row) } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(e.asked.enumerated()), id: \.offset) { _, words in
+                                    Text("You: \(words)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.sky).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if open, e.asked.isEmpty, exchanges.count > 1 { Text("Afterwards").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }
+                                if !open { Text(CardView.plain(e.gist)).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true) }
+                            }.multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                            if exchanges.count > 1 || row.kind != .finished { Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet) }
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).allowsHitTesting(exchanges.count > 1 || row.kind != .finished)
+                    if open { answer(e.reply) }
+                }
+            }
         }
     }
 

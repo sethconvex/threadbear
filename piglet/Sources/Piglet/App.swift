@@ -64,6 +64,9 @@ enum Pictures {
         shot("25-decline", dir) { $0.pose(talk: nil, meetings: Array(meetings.dropFirst()), first: true, dayOpen: true) }
         shot("26-declining", dir) { $0.pose(talk: nil, meetings: Array(meetings.dropFirst()), first: true, dayOpen: true); $0.calendar.decline(meetings[2]) }
         shot("27-dismissed", dir) { s in s.dismiss(s.rows.first { $0.id == "s3" }!) }
+        shot("28-earlier", dir) { $0.restOpen = true; $0.pose(talk: nil, meetings: [meetings[1]]) }
+        shot("30-answers", dir) { $0.picked = "s7" }
+        shot("29-earlier-read", dir) { $0.restOpen = true; $0.picked = "s6" }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }
         shot("8-long-edit", dir) { $0.picked = "s3"; $0.onlyCard("c3") }
@@ -71,7 +74,7 @@ enum Pictures {
         shot("10-allowing", dir) { $0.picked = "s3"; $0.pose(talk: .init(threadId: "s3", phase: .confirming("Allow"))) }
         shot("15-links", dir) { $0.picked = "s1" }
         shot("16-finished", dir) { $0.picked = "s5" }
-        shot("17-finished-open", dir) { $0.picked = "s5"; $0.unfold(Samples.threads.last!) }
+        shot("17-finished-open", dir) { $0.picked = "s5"; $0.unfold(Samples.threads.first { $0.id == "s5" }!) }
         startShots(dir)
         callShots(dir)
         let picture = dir.appendingPathComponent("17-finished-open.png").path
