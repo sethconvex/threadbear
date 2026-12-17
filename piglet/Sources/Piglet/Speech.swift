@@ -9,21 +9,13 @@ enum CallSpeech {
     }
 
     static func ready() async -> Bool {
-        if #available(macOS 26.0, *), await transcriber() != nil { return true }
+        if #available(macOS 26.0, *), await Dictation.transcriber(live: false) != nil { return true }
         return SFSpeechRecognizer()?.supportsOnDeviceRecognition == true
     }
 
     static func words(_ url: URL) async throws -> [Spoken] {
-        if #available(macOS 26.0, *), let t = await transcriber() { return try await analyze(url, t) }
+        if #available(macOS 26.0, *), let t = await Dictation.transcriber(live: false) { return try await analyze(url, t) }
         return try await recognize(url)
-    }
-
-    @available(macOS 26.0, *)
-    private static func transcriber() async -> SpeechTranscriber? {
-        guard SpeechTranscriber.isAvailable else { return nil }
-        var locale = await SpeechTranscriber.supportedLocale(equivalentTo: .current)
-        if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
-        return locale.map { SpeechTranscriber(locale: $0, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange]) }
     }
 
     @available(macOS 26.0, *)

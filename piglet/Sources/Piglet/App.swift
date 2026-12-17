@@ -71,6 +71,8 @@ enum Pictures {
         shot("35-read", dir) { $0.poseRead("s7", upTo: Samples.answers["s7"]![1].seq); $0.picked = "s7" }
         shot("33-pull", dir) { $0.openPull = Samples.pulls[0].id; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("34-started-by-thread", dir) { $0.startedByThread = true }
+        shot("36-row-listening", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .listening)) }
+        shot("37-row-confirming", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .confirming("Write a brief note for the team. But don’t send it yet. Ask me first."))) }
         shot("29-earlier-read", dir) { $0.restOpen = true; $0.picked = "s6" }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }

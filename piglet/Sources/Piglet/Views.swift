@@ -178,7 +178,17 @@ private struct RowView: View {
     @ObservedObject var store: Store
     let row: ThreadRow
     private var news: String? { row.news ?? store.card(row)?.headline }
+    private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            line
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase).padding(.horizontal, 8).padding(.bottom, 8).frame(width: 376, alignment: .leading) }
+        }
+        .padding(4)
+        .pill(row.id, edge: row.isQuiet ? .white.opacity(0.1) : row.kind == .finished ? Ink.sky.opacity(0.7) : Ink.orange.opacity(0.7))
+    }
+
+    private var line: some View {
         HStack(spacing: 7) {
             Button { store.picked = row.id } label: {
                 HStack(spacing: 7) {
@@ -189,18 +199,16 @@ private struct RowView: View {
                     }.multilineTextAlignment(.leading)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            if store.canTalk(row) { Mic(id: row.id, live: false) }
-            if !row.isQuiet { Dismiss(row: row) { store.dismiss(row) } }
+            if store.canTalk(row) { Mic(id: row.id, live: phase == .listening) }
+            Dismiss(row: row) { store.dismiss(row) }
         }
-        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4)
-        .pill(row.id, edge: row.isQuiet ? .white.opacity(0.1) : row.kind == .finished ? Ink.sky.opacity(0.7) : Ink.orange.opacity(0.7))
     }
 }
 
 private struct Dismiss: View {
     let row: ThreadRow
     let action: () -> Void
-    var body: some View { Cross(row.kind == .finished ? "Mark read" : "Not now: back tomorrow at 9:00am", action: action) }
+    var body: some View { Cross(row.isQuiet ? "Take off this list" : row.kind == .finished ? "Mark read" : "Not now: back tomorrow at 9:00am", action: action) }
 }
 
 private struct Cross: View {
@@ -329,20 +337,21 @@ private struct CardView: View {
                 }
             }
             if let card, case .approval(let a) = card.kind { ApprovalBody(store: store, card: card, approval: a) }
-            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if severalAsks { AskList(store: store, row: row) } else { answers }
+            Group { if severalAsks { AskList(store: store, row: row) } else { answers } }.still(while: phase)
             let exchanges = store.fresh(row)
             if row.kind != .card, !exchanges.isEmpty {
                 Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
                 Answers(store: store, row: row, exchanges: exchanges)
             }
-            if let why = store.errors[row.id] {
-                Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
-            }
             HStack(spacing: 16) {
-                if phase != nil || severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
+                if severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
-                if store.canTalk(row), micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
+                if store.canTalk(row) { Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3) }
+            }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) }
+            if let why = store.errors[row.id] {
+                Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(13).frame(width: 400, alignment: .leading)
@@ -446,26 +455,27 @@ private struct FinishedCard: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("Fold")
                 Spacer(minLength: 0)
-                if !row.isQuiet { Dismiss(row: row) { store.dismiss(row) } }
+                Dismiss(row: row) { store.dismiss(row) }
             }
             if exchanges.isEmpty {
                 Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
             } else { Answers(store: store, row: row, exchanges: exchanges) }
-            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if let next = exchanges.last?.reply.next, !next.isEmpty {
+            if let next = exchanges.last?.reply.next, !next.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Do next").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet)
                     ForEach(next, id: \.self) { words in
                         Choice(option: .init(label: words, detail: nil), picked: false) { store.tap(words, row) }
                     }
-                }
+                }.still(while: phase)
             }
-            if let why = store.errors[row.id] { Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true) }
             HStack(spacing: 16) {
                 Quiet("Open") { store.open(row.id) }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
-                if micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
+                Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3)
             }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) }
+            if let why = store.errors[row.id] { Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(13).frame(width: 400, alignment: .leading)
         .pill(row.id, radius: 18, edge: row.isQuiet ? .white.opacity(0.25) : Ink.sky, width: 2)
@@ -618,6 +628,14 @@ private struct CardAnswers: View {
             }
         case .elsewhere: EmptyView()
         }
+    }
+}
+
+private extension View {
+    /// Dimmed, not removed, while you answer: what's above a mic mustn't move it from under the pointer.
+    func still(while phase: Store.Phase?) -> some View {
+        let idle: Bool = switch phase { case nil, .failed, .sent: true; default: false }
+        return opacity(idle ? 1 : 0.35).allowsHitTesting(idle)
     }
 }
 

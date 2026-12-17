@@ -24,7 +24,7 @@ Pull requests waiting for your review, and reviews of your own, have rows too. O
 
 Threadbear's runner opens Piglet when it starts, if it's in `~/Applications`. If you quit Piglet from its menu, it stays shut until you open it. Open it yourself the first time rather than from a thread: macOS passes a thread's environment on to the app, and Threadbear would then take your answers for that thread's.
 
-The ✕ means "not now", and sends nothing to the thread. One that needs you goes away until 9:00am tomorrow, in Threadbear too; the note that says so has an Undo button. A finished one is marked read.
+The ✕ means "not now", and sends nothing to the thread. One that needs you goes away until 9:00am tomorrow, in Threadbear too; the note that says so has an Undo button. A finished one is marked read. One under Earlier leaves the list until it has something new.
 
 "Earlier" holds the rest of the inbox: threads you have already read. Click one to read its last reply, or hold its mic to carry on with it.
 

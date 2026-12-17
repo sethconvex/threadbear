@@ -79,7 +79,7 @@ final class Store: ObservableObject {
         let first = needing.prefix(Self.maxRows)
         return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
     }
-    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : pulls.contains { $0.id == openPull } ? nil : shown.first { $0.kind != .finished }?.id) }
+    var openId: String? { (shown.contains { $0.id == picked } ? picked : pulls.contains { $0.id == openPull } ? nil : shown.first { $0.kind != .finished }?.id) }
 
     init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
@@ -164,7 +164,16 @@ final class Store: ObservableObject {
         }
     }
 
-    func dismiss(_ row: ThreadRow) { row.kind == .finished ? gotIt(row) : later(row) }
+    func dismiss(_ row: ThreadRow) { row.isQuiet ? drop(row) : row.kind == .finished ? gotIt(row) : later(row) }
+
+    private var dropped = UserDefaults.standard.dictionary(forKey: "dropped") as? [String: Int] ?? [:] { didSet { if !sample { UserDefaults.standard.set(dropped, forKey: "dropped") } } }
+    private func drop(_ row: ThreadRow) {
+        if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
+        if picked == row.id { picked = nil }
+        dropped[row.id] = row.lastSeq
+        rows.removeAll { $0.id == row.id }
+        say("Off this list until it has something new") { [weak self] in self?.dropped[row.id] = nil; self?.refresh() }
+    }
 
     func fresh(_ row: ThreadRow) -> [Exchange] {
         let all = answers[row.id] ?? [], new = all.filter { $0.seq > readTo[row.id] ?? 0 }
@@ -285,7 +294,7 @@ final class Store: ObservableObject {
     }
 
     func refresh() {
-        let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id)) }.sorted(by: ThreadRow.inOrder)
+        let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id) && !($0.isQuiet && $0.lastSeq <= dropped[$0.id] ?? -1)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
         if next != rows { rows = next }
         fetchReplies()

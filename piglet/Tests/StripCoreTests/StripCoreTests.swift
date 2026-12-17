@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import StripCore
 
@@ -331,5 +332,34 @@ final class StripCoreTests: XCTestCase {
         XCTAssertFalse(try aside(["stamp": "2025-01-01T00:00:00Z", "untilMs": NSNull()]))
         XCTAssertTrue(try aside(["stamp": "x", "untilMs": 100_001])); XCTAssertFalse(try aside(["stamp": "x", "untilMs": 99_999]))
         XCTAssertTrue(all[1].isAside([all[1].id: all[1].stamp], appSettings: nil, now: Date()))
+    }
+
+    func testDictationKeepsWhatCameBeforeAPause() async throws {
+        guard #available(macOS 26.0, *), await Dictation.prepare() else { throw XCTSkip("no speech model on this Mac") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).aiff")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let say = try Process.run(URL(fileURLWithPath: "/usr/bin/say"), arguments: ["-o", url.path, "Write a brief note for the team. [[slnc 3500]] But don't send it yet. [[slnc 2500]] Ask me first."])
+        say.waitUntilExit()
+        let file = try AVAudioFile(forReading: url)
+        let shown = Heard()
+        let d = Dictation { shown.add($0) }
+        while file.framePosition < file.length {
+            let b = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024))
+            try file.read(into: b)
+            d.hear(b)
+        }
+        let words = await d.finish()
+        for part in ["brief note for the team", "send it yet", "Ask me first"] {
+            XCTAssertEqual(words.components(separatedBy: part).count, 2, words)
+            XCTAssertTrue(shown.all.allSatisfy { $0.components(separatedBy: part).count <= 2 }, "\(shown.all)")
+        }
+        XCTAssertEqual(shown.all.last, words)
+    }
+
+    private final class Heard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var said: [String] = []
+        var all: [String] { lock.withLock { said } }
+        func add(_ s: String) { lock.withLock { said.append(s) } }
     }
 }

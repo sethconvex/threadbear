@@ -1,8 +1,7 @@
 import AVFoundation
 import Speech
+import StripCore
 
-/// Sends the whole recording transcribed once, not the live words: the live recogniser
-/// restarts after a pause and drops words when its pieces are joined.
 @MainActor
 final class Voice: ObservableObject {
     @Published private(set) var partial = ""
@@ -30,6 +29,10 @@ final class Voice: ObservableObject {
     private var current = ""
     private var began = Date()
     private var observer: NSObjectProtocol?
+    private var dictation: (any Sendable)?
+    private var canDictate = false
+
+    init() { if #available(macOS 26.0, *) { Task { canDictate = await Dictation.prepare() } } }
 
     static var ready: Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && SFSpeechRecognizer.authorizationStatus() == .authorized
@@ -42,7 +45,7 @@ final class Voice: ObservableObject {
     }
 
     func begin() throws {
-        guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { throw Failure.unavailable }
+        guard canDictate || recognizer?.isAvailable == true && recognizer?.supportsOnDeviceRecognition == true else { throw Failure.unavailable }
         generation += 1
         let mine = generation
         partial = ""; finished = ""; current = ""; began = Date()
@@ -51,6 +54,9 @@ final class Voice: ObservableObject {
         req.requiresOnDeviceRecognition = true
         req.taskHint = .dictation
         request = req
+        if #available(macOS 26.0, *), canDictate {
+            dictation = Dictation { [weak self] words in Task { @MainActor in if let self, self.generation == mine { self.partial = words } } }
+        }
         try listen(req, recording: true)
         media?.pause()
         // A Bluetooth headset changes the input format as it switches to its mic, which silences the tap.
@@ -60,11 +66,12 @@ final class Voice: ObservableObject {
                 try? self.listen(req, recording: false)
             }
         }
-        task = recognizer.recognitionTask(with: req) { [weak self] result, _ in
+        if dictation != nil { return }
+        task = recognizer?.recognitionTask(with: req) { [weak self] result, _ in
             let text = result?.bestTranscription.formattedString ?? ""
             Task { @MainActor in
                 guard let self, self.generation == mine, !text.isEmpty else { return }
-                if !self.current.isEmpty, !Self.continues(self.current, text) { self.finished = Self.join(self.finished, self.current) }
+                if !self.current.isEmpty, Self.restarted(self.current, text) { self.finished = Self.join(self.finished, self.current) }
                 self.current = text
                 self.partial = Self.join(self.finished, text)
             }
@@ -79,7 +86,9 @@ final class Voice: ObservableObject {
         guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.audio("no input device") }
         let take = self.take
         if recording { take.open(format) } else { take.spoil() }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in req.append(buffer); take.write(buffer) }
+        let hear: (AVAudioPCMBuffer) -> Void
+        if #available(macOS 26.0, *), let dictation = dictation as? Dictation { hear = dictation.hear } else { hear = req.append }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in hear(buffer); take.write(buffer) }
         engine.prepare()
         do { try engine.start() } catch { input.removeTap(onBus: 0); throw Failure.audio(error.localizedDescription) }
     }
@@ -90,13 +99,22 @@ final class Voice: ObservableObject {
         let seconds = Date().timeIntervalSince(began)
         let url = take.close()
         defer { if let url { try? FileManager.default.removeItem(at: url) } }
-        if let url, let whole = await transcribe(url, limit: min(8, 2 + seconds * 0.5)), !whole.isEmpty { return whole }
+        if #available(macOS 26.0, *), let live = dictation as? Dictation {
+            dictation = nil
+            let words = await within(seconds: min(8, 3 + seconds * 0.5)) { done in Task { done(await live.finish()) } }
+            guard generation == mine else { return "" }
+            if let words, !words.isEmpty { partial = words; return words }
+            live.cancel()
+        }
+        if finished.isEmpty, let url, let whole = await transcribe(url, limit: min(8, 2 + seconds * 0.5)), !whole.isEmpty { return whole }
         guard generation == mine else { return "" }
         return partial.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func cancel() {
         stopMic(); generation += 1; partial = ""
+        if #available(macOS 26.0, *) { (dictation as? Dictation)?.cancel() }
+        dictation = nil
         task?.cancel(); task = nil
         if let url = take.close() { try? FileManager.default.removeItem(at: url) }
     }
@@ -129,9 +147,10 @@ final class Voice: ObservableObject {
 
     static func join(_ a: String, _ b: String) -> String { a.isEmpty ? b : a + " " + b }
 
-    static func continues(_ was: String, _ now: String) -> Bool {
-        let a = was.lowercased().split(separator: " "), b = now.lowercased().split(separator: " ")
-        return zip(a, b).prefix { $0 == $1 }.count >= min(3, a.count, b.count)
+    /// Starting over gives a word or two. A rewording, even of the first words, keeps about the same length.
+    static func restarted(_ was: String, _ now: String) -> Bool {
+        let a = was.split(separator: " ").count, b = now.split(separator: " ").count
+        return b * 2 <= a
     }
 }
 

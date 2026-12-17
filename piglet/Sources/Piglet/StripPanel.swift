@@ -38,16 +38,39 @@ final class StripPanel: NSPanel {
         }
     }
 
+    private var hidden = false
     func smoke() {
-        alphaValue = 0
+        alphaValue = 0; hidden = true; ignoresMouseEvents = true
         Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
-                exit(self.shapes["grip"] == nil ? 1 : 0)
+                guard self.shapes["grip"] != nil else { exit(1) }
+                Task { let fine = self.store.sample ? await self.micsStay() : true; exit(fine ? 0 : 1) }
             }
         }
+    }
+
+    private func micsStay() async -> Bool {
+        var still = true, presses = 0
+        for open in [nil] + store.rows.map({ Optional($0.id) }) {
+            store.restOpen = true; store.pillHovered = true; store.picked = open
+            try? await Task.sleep(for: .milliseconds(150))
+            let before = shapes.filter { $0.key.hasPrefix("mic:") }
+            for (mic, at) in before {
+                presses += 1
+                for phase in [Store.Phase.listening, .confirming("A long answer that runs over more than one line, because people talk for longer than they type.")] {
+                    store.pose(talk: .init(threadId: String(mic.dropFirst(4)), phase: phase))
+                    try? await Task.sleep(for: .milliseconds(60))
+                    if shapes[mic].map({ $0 != at }) ?? (phase == .listening) { still = false; print("moved:", mic, "open:", open ?? "none", at.origin, shapes[mic]?.origin ?? "gone") }
+                }
+                store.pose(talk: nil)
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+        }
+        print("mics stay put: \(still), \(presses) presses")
+        return still && presses > 0
     }
 
     override var canBecomeKey: Bool { false }
@@ -59,7 +82,7 @@ final class StripPanel: NSPanel {
     }
 
     private func look() {
-        guard press == nil else { return }
+        guard press == nil, !hidden else { return }
         let on = hit("hit:") != nil
         if ignoresMouseEvents == on { ignoresMouseEvents = !on }
         if store.pointerInside != on { store.pointerInside = on }
