@@ -295,8 +295,17 @@ final class Store: ObservableObject {
         confirm(.card(r), r.words, row.id)
     }
 
+    private var openedThere: [String: (seq: Int, until: Date)] = [:]
+    /// Opened in Threadbear, so it's in front of you there. Back if it still wants you later, in case you were called away.
+    private func putAside(_ row: ThreadRow) {
+        openedThere[row.id] = (row.lastSeq, Date().addingTimeInterval(30 * 60))
+        if talk?.threadId != row.id { rows.removeAll { $0.id == row.id } }
+        if picked == row.id { picked = nil }
+    }
+    private func isOpenThere(_ row: ThreadRow) -> Bool { openedThere[row.id].map { row.lastSeq <= $0.seq && (row.isQuiet || Date() < $0.until) } ?? false }
+
     func refresh() {
-        let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id) && !($0.isQuiet && $0.lastSeq <= dropped[$0.id] ?? -1)) }.sorted(by: ThreadRow.inOrder)
+        let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id) && !isOpenThere($0) && !($0.isQuiet && $0.lastSeq <= dropped[$0.id] ?? -1)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
         if next != rows { rows = next }
         fetchReplies()
@@ -532,6 +541,7 @@ final class Store: ObservableObject {
     }
 
     func open(_ id: String?) {
+        if let id, let row = threads[id] { putAside(row) }
         if let id, !sample, let url = URL(string: "threadbear://thread/\(id)") { NSWorkspace.shared.open(url); return }
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mikerosoft.threadbear.desktop") else { return }
         NSWorkspace.shared.openApplication(at: app, configuration: .init())

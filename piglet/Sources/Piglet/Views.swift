@@ -28,7 +28,7 @@ struct Shapes: PreferenceKey {
 }
 extension View {
     func shape(_ id: String) -> some View {
-        background(GeometryReader { g in Color.clear.preference(key: Shapes.self, value: [id: g.frame(in: .named("strip"))]) })
+        background(GeometryReader { g in Color.clear.preference(key: Shapes.self, value: [id: g.frame(in: .global)]) })
     }
     func pill(_ id: String, radius: CGFloat = 15, edge: Color = .white.opacity(0.1), width: CGFloat = 1) -> some View {
         background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Ink.ground).shadow(color: .black.opacity(0.35), radius: 3, y: 1))
@@ -52,7 +52,6 @@ struct StripView: View {
         .frame(width: 440, alignment: .leading)
         .fixedSize(horizontal: false, vertical: store.room == nil)
         .frame(maxHeight: store.room, alignment: .top)
-        .coordinateSpace(name: "strip")
         .environment(\.colorScheme, .dark)
     }
 
