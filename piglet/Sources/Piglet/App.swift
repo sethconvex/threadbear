@@ -63,6 +63,7 @@ enum Pictures {
         shot("5-two-questions", dir) { $0.picked = "s2"; $0.pose(talk: nil, meetings: meetings, first: true, dayOpen: true) }
         shot("25-decline", dir) { $0.pose(talk: nil, meetings: Array(meetings.dropFirst()), first: true, dayOpen: true) }
         shot("26-declining", dir) { $0.pose(talk: nil, meetings: Array(meetings.dropFirst()), first: true, dayOpen: true); $0.calendar.decline(meetings[2]) }
+        shot("27-dismissed", dir) { s in s.dismiss(s.rows.first { $0.id == "s3" }!) }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }
         shot("8-long-edit", dir) { $0.picked = "s3"; $0.onlyCard("c3") }

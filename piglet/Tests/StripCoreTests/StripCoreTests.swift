@@ -264,4 +264,23 @@ final class StripCoreTests: XCTestCase {
         XCTAssertTrue(Transcript.hasWords(t.text()))
         XCTAssertEqual(Transcript.title(of: t.text()), "Zoom call")
     }
+
+    func testDismissedCardReturnsForANewAsk() {
+        var row = ThreadRow(id: "a", title: "A")
+        row.waitState = "needsYou"; row.needs = "you"; row.asks = [Ask(action: "Which?")]; row.asksSeq = 5; row.lastSeq = 6
+        var d = Dismissed()
+        XCTAssertFalse(d.hides(row, cardId: nil))
+        d.add(row, cardId: nil)
+        row.lastSeq = 9
+        XCTAssertTrue(Dismissed(d.marks).hides(row, cardId: nil))
+        row.asksSeq = 12
+        XCTAssertFalse(d.hides(row, cardId: nil))
+        row.status = "waiting"; row.waitState = "card"
+        XCTAssertFalse(d.hides(row, cardId: "c1"))
+        d.add(row, cardId: "c1")
+        row.lastSeq = 20
+        XCTAssertTrue(d.hides(row, cardId: "c1"))
+        XCTAssertTrue(d.hides(row, cardId: nil))
+        XCTAssertFalse(d.hides(row, cardId: "c2"))
+    }
 }

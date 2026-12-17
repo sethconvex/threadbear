@@ -37,6 +37,7 @@ final class Store: ObservableObject {
 
     private var threads: [String: ThreadRow] = [:]
     private var answered: Set<String> = []
+    @Published private(set) var dismissed = Dismissed() { didSet { if !sample { UserDefaults.standard.set(dismissed.marks, forKey: "dismissed") } } }
     private var client: RunnerClient?
     private var heldSince = Date.distantPast
     private enum Outgoing { case message(Answer), card(CardReply), thread(String) }
@@ -69,6 +70,7 @@ final class Store: ObservableObject {
     init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
         sample = client == nil
+        if client != nil, !testing { dismissed = Dismissed(UserDefaults.standard.dictionary(forKey: "dismissed") as? [String: String] ?? [:]) }
         calendar = CalendarSource(live: liveCalendar)
         calls = CallNotes(live: client != nil && !testing)
         if !sample, !testing { setMedia() }
@@ -117,10 +119,10 @@ final class Store: ObservableObject {
             let isNew = row.wantsYou() && threads[row.id]?.wantsYou() != true
             threads[row.id] = row
             if row.kind == .card { fetch(row.id) } else { cards[row.id] = nil }
-            if !row.wantsYou() { answered.remove(row.id); errors[row.id] = nil }
+            if !row.wantsYou() { answered.remove(row.id); errors[row.id] = nil; if row.archived || !dismissed.hides(row, cardId: nil) { dismissed.forget(row.id) } }
             if isNew, row.kind != .finished, !answered.contains(row.id), collapsed { collapsed = false }
         case "thread.deleted":
-            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; replies[id] = nil; replyAsked[id] = nil }
+            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; replies[id] = nil; replyAsked[id] = nil; dismissed.forget(id) }
         default: return
         }
         refresh()
@@ -189,7 +191,7 @@ final class Store: ObservableObject {
                         if page.count < size { break }
                     }
                 }
-                if threads[id]?.kind == .card, cards[id] != log { cards[id] = log }
+                if threads[id]?.kind == .card, cards[id] != log { cards[id] = log; refresh() }
             } catch {}
         }
     }
@@ -212,7 +214,7 @@ final class Store: ObservableObject {
     }
 
     func refresh() {
-        let target = threads.values.filter { $0.id == talk?.threadId || ($0.wantsYou() && !answered.contains($0.id)) }.sorted(by: ThreadRow.inOrder)
+        let target = threads.values.filter { $0.id == talk?.threadId || ($0.wantsYou() && !answered.contains($0.id) && !dismissed.hides($0, cardId: cards[$0.id]?.open.first?.id)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
         if next != rows { rows = next }
         fetchReplies()
@@ -374,6 +376,12 @@ final class Store: ObservableObject {
         let morning = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: Date().addingTimeInterval(86_400))!
         change(row, ["snoozedUntil": ISO8601DateFormatter().string(from: morning)], said: "Back tomorrow at 9:00am")
     }
+    func dismiss(_ row: ThreadRow) {
+        if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
+        dismissed.add(row, cardId: card(row)?.id)
+        refresh(); say("Dismissed. Right-click Piglet to bring it back")
+    }
+    func bringBack() { dismissed.clear(); collapsed = false; refresh() }
     func archive(_ row: ThreadRow) { change(row, ["archived": true], said: "Archived “\(row.title)”") }
 
     private func change(_ row: ThreadRow, _ fields: [String: Any], said: String) {

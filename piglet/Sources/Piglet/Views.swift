@@ -178,6 +178,13 @@ private struct CardView: View {
         return true
     }
 
+    private var canDismiss: Bool {
+        switch phase {
+        case nil, .failed: return true
+        default: return false
+        }
+    }
+
     private var micWorks: Bool {
         switch phase {
         case nil, .listening, .failed, .sent: return true
@@ -191,6 +198,12 @@ private struct CardView: View {
                 Badge(row: row)
                 Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
                     .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
+                if canDismiss {
+                    Spacer(minLength: 0)
+                    Button { store.dismiss(row) } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 26, height: 26).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Dismiss without answering").accessibilityLabel("Dismiss without answering")
+                }
             }
             Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
                 .lineSpacing(1).fixedSize(horizontal: false, vertical: true)
