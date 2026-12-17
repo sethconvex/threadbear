@@ -16,6 +16,14 @@ Open the day with the arrow on the meeting row to see Decline beside each invita
 
 An answer waits two seconds before it sends, with an Undo button.
 
+The next meeting's time sits in the top pill. Click it to open or put away the calendar row, which shows by itself from ten minutes before a meeting.
+
+Once you leave a finished thread you opened, its answers count as read, in Threadbear too. Next time they're folded under "you've read", and only newer ones show.
+
+Pull requests waiting for your review, and reviews of your own, have rows too. One you archived in Threadbear stays away until you're asked again. Opening a row lets you start a thread that reviews it and posts nothing, or open it on GitHub.
+
+Threadbear's runner opens Piglet when it starts, if it's in `~/Applications`. If you quit Piglet from its menu, it stays shut until you open it. Open it yourself the first time rather than from a thread: macOS passes a thread's environment on to the app, and Threadbear would then take your answers for that thread's.
+
 The ✕ means "not now", and sends nothing to the thread. One that needs you goes away until 9:00am tomorrow, in Threadbear too; the note that says so has an Undo button. A finished one is marked read.
 
 "Earlier" holds the rest of the inbox: threads you have already read. Click one to read its last reply, or hold its mic to carry on with it.

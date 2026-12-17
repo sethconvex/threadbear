@@ -21,6 +21,8 @@ public struct Meeting: Identifiable, Equatable, Sendable {
         link != nil && now < end && start.timeIntervalSince(now) <= 5 * 60 && now.timeIntervalSince(start) < 15 * 60
     }
 
+    public func isSoon(now: Date) -> Bool { start.timeIntervalSince(now) <= 10 * 60 && now < end }
+
     public static func today(_ all: [Meeting], now: Date, dayEnd: Date) -> [Meeting] {
         all.filter { $0.end > now && $0.start.addingTimeInterval(30 * 60) > now && $0.start < dayEnd }
             .sorted { ($0.start, $0.id) < ($1.start, $1.id) }

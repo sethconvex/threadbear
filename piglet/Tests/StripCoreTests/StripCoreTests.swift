@@ -307,4 +307,19 @@ final class StripCoreTests: XCTestCase {
         let end: [[String: Any]] = [["type": "assistant.text", "turnId": "a", "text": "Because.", "final": true], ["type": "turn.completed", "seq": 2, "turnId": "a"]]
         XCTAssertEqual(Exchange.waiting(in: [e] + end, seenSeq: 0).map(\.asked), [["and why?"]])
     }
+
+    func testPullRequests() throws {
+        let all = PullRequest.list(["requests": [["url": "https://github.com/a/b/pull/1", "repo": "b", "title": "One", "author": "ann", "requestedAt": "2026-01-01T00:00:00Z"],
+                                                 ["url": "https://github.com/a/b/pull/2", "repo": "b", "draft": true], ["url": "file:///x", "repo": "b"]],
+                                    "reviewed": [["url": "https://github.com/a/b/pull/3", "repo": "b", "title": "", "verdict": "changes", "by": ["bo", "cy"], "reviewedAt": "2026-02-01T00:00:00Z"]]])
+        XCTAssertEqual(all.map(\.verdict), ["Changes asked for by bo, cy", "ann wants your review"])
+        XCTAssertEqual(all.map(\.title), ["A pull request in b", "One"])
+        func aside(_ kept: [String: Any], _ own: [String: String] = [:]) throws -> Bool {
+            all[1].isAside(own, appSettings: try JSONSerialization.data(withJSONObject: ["reviewHidden": [all[1].id: kept]]), now: Date(timeIntervalSince1970: 100))
+        }
+        XCTAssertTrue(try aside(["stamp": "2026-01-01T00:00:00Z", "untilMs": NSNull()]))
+        XCTAssertFalse(try aside(["stamp": "2025-01-01T00:00:00Z", "untilMs": NSNull()]))
+        XCTAssertTrue(try aside(["stamp": "x", "untilMs": 100_001])); XCTAssertFalse(try aside(["stamp": "x", "untilMs": 99_999]))
+        XCTAssertTrue(all[1].isAside([all[1].id: all[1].stamp], appSettings: nil, now: Date()))
+    }
 }

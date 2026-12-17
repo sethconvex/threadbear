@@ -83,6 +83,7 @@ final class StripPanel: NSPanel {
         switch e.type {
         case .leftMouseDown:
             if let id = hit("mic:") { press = .mic; store.micDown(String(id.dropFirst(4))); return }
+            if hit("cal") != nil { if let next = store.nextMeeting { store.toggleCalendar(next) }; return }
             if hit("grip") != nil { press = .grip(mouse: NSEvent.mouseLocation, origin: frame.origin, moved: false); return }
         case .leftMouseDragged:
             switch press {
@@ -126,8 +127,15 @@ final class StripPanel: NSPanel {
         m.addItem(withTitle: "Show Call Transcripts", action: #selector(openCalls), keyEquivalent: "").target = self
         if Main.updater?.failed != nil { m.addItem(withTitle: "Couldn’t Update: See Why", action: #selector(openLog), keyEquivalent: "").target = self }
         m.addItem(.separator())
-        m.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
+        m.addItem(withTitle: "Quit \(appName)", action: #selector(quit), keyEquivalent: "").target = self
         m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+    /// Threadbear's runner opens Piglet when it starts, unless this file says you quit it.
+    static let stayShut = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Piglet/quit")
+    @objc private func quit() {
+        try? FileManager.default.createDirectory(at: Self.stayShut.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data().write(to: Self.stayShut)
+        NSApp.terminate(nil)
     }
     @objc private func openLog() { NSWorkspace.shared.open(Updater.log) }
     @objc private func toggleCalls() { store.calls.off.toggle() }

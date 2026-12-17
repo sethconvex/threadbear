@@ -18,15 +18,26 @@ final class Store: ObservableObject {
     @Published private(set) var talk: Talk?
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var flash: String?
-    @Published var picked: String? { didSet { if picked != oldValue { fetchReplies() } } }
+    @Published var picked: String? { didSet { if picked != oldValue { if let oldValue { left(oldValue) }; if picked != nil { openPull = nil }; fetchReplies() } } }
     @Published var restOpen = false { didSet { fetchReplies() } }
     @Published private(set) var undoFlash: (() -> Void)?
     @Published var pillHovered = false
     @Published private(set) var started: String?
     @Published var meetingFirst = false
     @Published var dayOpen = false
+    @Published var calendarOpen = false
+    @Published private var meetingsAside: Set<String> = []
+    @Published private(set) var pulls: [PullRequest] = []
+    @Published var openPull: String?
+    @Published var pullsOpen = false
+    @Published var readOpen: Set<String> = []
+    private var readTo = UserDefaults.standard.dictionary(forKey: "readTo") as? [String: Int] ?? [:] { didSet { if !sample { UserDefaults.standard.set(readTo, forKey: "readTo") } } }
+    private var pullsAside = UserDefaults.standard.dictionary(forKey: "pullsAside") as? [String: String] ?? [:] { didSet { if !sample { UserDefaults.standard.set(pullsAside, forKey: "pullsAside") } } }
+    private var pullsRead = Date.distantPast
+    /// Threadbear takes what a process started by a thread says as that thread's words, not yours.
+    @Published var startedByThread = false
     @Published var mediaPlays = UserDefaults.standard.bool(forKey: "mediaPlays") { didSet { if !sample { UserDefaults.standard.set(mediaPlays, forKey: "mediaPlays"); setMedia() } } }
-    @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { if !sample { UserDefaults.standard.set(collapsed, forKey: "collapsed") } } }
+    @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { if collapsed { picked = nil }; if !sample { UserDefaults.standard.set(collapsed, forKey: "collapsed") } } }
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
 
@@ -41,7 +52,7 @@ final class Store: ObservableObject {
     private var answered: Set<String> = []
     private var client: RunnerClient?
     private var heldSince = Date.distantPast
-    private enum Outgoing { case message(Answer), card(CardReply), thread(String) }
+    private enum Outgoing { case message(Answer), card(CardReply), thread(String, careful: Bool) }
     private var outgoing: Outgoing?
     private var asked: Answer?
     private var askedCard: Card?
@@ -68,14 +79,14 @@ final class Store: ObservableObject {
         let first = needing.prefix(Self.maxRows)
         return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
     }
-    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first { $0.kind != .finished }?.id) }
+    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : pulls.contains { $0.id == openPull } ? nil : shown.first { $0.kind != .finished }?.id) }
 
     init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
         sample = client == nil
         calendar = CalendarSource(live: liveCalendar)
         calls = CallNotes(live: client != nil && !testing)
-        if !sample, !testing { setMedia() }
+        if !sample, !testing { setMedia(); startedByThread = ProcessInfo.processInfo.environment["THREADBEAR_THREAD_ID"]?.isEmpty == false }
         calendar.say = { [weak self] in self?.say($0) }
         calls.meetings = { [weak calendar] in calendar?.meetings ?? [] }
         calls.startThread = { [weak self] title, text in
@@ -92,9 +103,10 @@ final class Store: ObservableObject {
             threads = Dictionary(uniqueKeysWithValues: Samples.threads.map { ($0.id, $0) })
             cards = Samples.cards
             answers = Samples.answers
+            pulls = Samples.pulls
             refresh()
         }
-        clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards() } }
+        clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards(); self?.fetchPulls() } }
     }
 
     private func setMedia() {
@@ -110,6 +122,7 @@ final class Store: ObservableObject {
                 threads = Dictionary(list.compactMap(ThreadRow.init).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 refresh()
                 fetchCards()
+                fetchPulls()
             } catch { connection = .down(error.localizedDescription) }
         }
     }
@@ -152,14 +165,61 @@ final class Store: ObservableObject {
 
     func dismiss(_ row: ThreadRow) { row.kind == .finished ? gotIt(row) : later(row) }
 
+    func fresh(_ row: ThreadRow) -> [Exchange] {
+        let all = answers[row.id] ?? [], new = all.filter { $0.seq > readTo[row.id] ?? 0 }
+        return new.isEmpty ? all.filter { $0.seq == all.last?.seq } : new
+    }
+    func alreadyRead(_ row: ThreadRow) -> [Exchange] { let new = Set(fresh(row).map(\.id)); return (answers[row.id] ?? []).filter { !new.contains($0.id) } }
+
+    private func markRead(_ id: String) { if let last = answers[id]?.last?.seq, last > readTo[id] ?? 0 { readTo[id] = last } }
+
+    private func left(_ id: String) {
+        guard !sample, let row = threads[id], row.kind == .finished, answers[id]?.isEmpty == false else { return }
+        markRead(id)
+        guard !row.isQuiet, let client else { return }
+        Task { try? await client.call("threads.markSeen", ["threadId": id, "seq": row.lastSeq]) }
+    }
+
+    private func fetchPulls() {
+        guard let client, connection == .connected, Date().timeIntervalSince(pullsRead) > 180 else { return }
+        pullsRead = Date()
+        Task {
+            guard let answer = try? await client.call("github.reviewRequests") else { return }
+            let settings = try? Data(contentsOf: RunnerHome().folder.appendingPathComponent("desktop-settings.json"))
+            pulls = PullRequest.list(answer).filter { !$0.isAside(pullsAside, appSettings: settings, now: Date()) }
+        }
+    }
+    func setAside(_ p: PullRequest) {
+        pullsAside[p.id] = p.stamp
+        let was = pulls
+        pulls.removeAll { $0.id == p.id }
+        say(p.reviewed ? "Back if it’s reviewed again" : "Back if you’re asked again") { [weak self] in self?.pullsAside[p.id] = nil; self?.pulls = was }
+    }
+    func startThread(on p: PullRequest) {
+        openPull = nil
+        // Its words are someone else's, so its thread mustn't start on Full access.
+        confirm(.thread(p.request, careful: true), p.reviewed ? "See what’s left on “\(p.title)”" : "Review “\(p.title)”", Self.newThread)
+    }
+
+    var nextMeeting: Meeting? {
+        guard !calendarHidden, calendar.access == .granted else { return nil }
+        let now = Date()
+        return Meeting.today(calendar.meetings, now: now, dayEnd: Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)).first
+    }
+    func poseRead(_ id: String, upTo seq: Int) { readTo[id] = seq }
+    func showsCalendar(_ next: Meeting, now: Date) -> Bool { calendarOpen || next.isSoon(now: now) && !meetingsAside.contains(next.id) }
+    func closeCalendar(_ next: Meeting) { calendarOpen = false; dayOpen = false; meetingsAside.insert(next.id) }
+    func toggleCalendar(_ next: Meeting) { if showsCalendar(next, now: Date()) { closeCalendar(next) } else { calendarOpen = true } }
+
     func isOpen(_ e: Exchange, _ row: ThreadRow) -> Bool {
         if let chosen = openAnswer[row.id] { return chosen == e.id }
-        return row.kind == .finished && e.id == answers[row.id]?.last?.id
+        return row.kind == .finished && e.id == fresh(row).last?.id
     }
     func toggle(_ e: Exchange, _ row: ThreadRow) { openAnswer[row.id] = .some(isOpen(e, row) ? nil : e.id) }
 
     private func gotIt(_ row: ThreadRow) {
         if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
+        markRead(row.id)
         hide(row.id); refresh()
         guard let client else { return }
         Task {
@@ -271,7 +331,7 @@ final class Store: ObservableObject {
             let words = await voice.finish()
             guard talk?.phase == .transcribing else { return }
             if words.isEmpty { talk?.phase = .failed("Didn’t catch that. Nothing was sent."); return }
-            if t.threadId == Self.newThread { return confirm(.thread(words), words, t.threadId) }
+            if t.threadId == Self.newThread { return confirm(.thread(words, careful: false), words, t.threadId) }
             guard let row = rows.first(where: { $0.id == t.threadId }) else { talk?.phase = .failed("That thread is gone. Nothing was sent.", words: words); return }
             if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
             var from = row
@@ -316,16 +376,16 @@ final class Store: ObservableObject {
         switch out {
         case .message(let a): await send(a, checked: checked)
         case .card(let r): await send(r)
-        case .thread(let words): await start(words)
+        case .thread(let words, let careful): await start(words, careful: careful)
         }
     }
 
-    private func start(_ words: String) async {
+    private func start(_ words: String, careful: Bool) async {
         talk?.phase = .sending(words)
         do {
             if sample { try await Task.sleep(for: .seconds(0.4)) } else {
                 guard let client else { throw RunnerError.notConnected }
-                started = (try await client.call("threads.create", ["text": words])["thread"] as? [String: Any])?["id"] as? String
+                started = (try await client.call("threads.create", ["text": words].merging(careful ? ["permissionMode": "auto"] : [:]) { $1 })["thread"] as? [String: Any])?["id"] as? String
             }
             talk?.phase = .sent(words)
             try? await Task.sleep(for: .seconds(5))
@@ -379,6 +439,7 @@ final class Store: ObservableObject {
                 try await client.call("threads.send", a.params)
             }
             talk?.phase = .sent(a.shown)
+            markRead(a.threadId)
             hide(a.threadId)
             try? await Task.sleep(for: .seconds(1.6))
             if talk?.threadId == a.threadId, case .sent = talk?.phase { talk = nil; refresh() }
@@ -440,11 +501,15 @@ final class Store: ObservableObject {
     func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
     func poseReply(_ id: String, _ text: String) { answers[id] = Exchange.waiting(in: [["type": "assistant.text", "text": text], ["type": "turn.completed", "seq": 1]], seenSeq: 0) }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
-        self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen
+        self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen; calendarOpen = dayOpen
     }
 }
 
 enum Samples {
+    static var pulls: [PullRequest] {
+        PullRequest.list(["requests": [["url": "https://github.com/sample/uploader/pull/7", "repo": "uploader", "title": "Retry uploads five times", "author": "robin", "requestedAt": "2026-12-16T00:00:00Z"]],
+                          "reviewed": [["url": "https://github.com/sample/site/pull/9", "repo": "site", "title": "Shorter share links", "verdict": "approved", "by": ["ash"], "reviewedAt": "2026-12-15T00:00:00Z"]]])
+    }
     static var answers: [String: [Exchange]] {
         let text = "The uploader now tries **five times** before it gives up, and [the tests pass](https://example.com/run).\n\n- **Retries:** it waits a little longer each time.\n- **Not tested:** a connection that drops halfway through a large file.\n- **Where it is:** on main, not deployed.\n\nThe old limit of three came from a setting nobody had changed since the first version. I left the setting in place so you can lower it again.\n\nDeploying takes about five minutes."
         func ask(_ seq: Int, _ turn: String, _ words: String) -> [String: Any] { ["type": "user.message", "seq": seq, "turnId": turn, "text": words] }

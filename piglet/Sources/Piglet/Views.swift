@@ -46,9 +46,11 @@ struct StripView: View {
             Pill(store: store)
             if let phase = store.newTalk { NewThreadCard(store: store, phase: phase) }
             CallCard(store: store, calls: store.calls)
+            if store.startedByThread { StartedByThread() }
             if !store.collapsed {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
                 ForEach(store.shownFirst) { thread($0) }
+                PullRows(store: store)
                 if !store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
                 if !store.rest.isEmpty {
                     Button { store.restOpen.toggle() } label: {
@@ -93,8 +95,8 @@ private struct Pill: View {
             }
             .frame(width: 24, height: 24).clipShape(Circle())
             .overlay(alignment: .topTrailing) {
-                if !store.needing.isEmpty {
-                    Text("\(store.needing.count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
+                if store.needing.count + store.pulls.count > 0 {
+                    Text("\(store.needing.count + store.pulls.count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
                         .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(Ink.orange)).offset(x: 6, y: -4)
                 }
             }
@@ -109,6 +111,15 @@ private struct Pill: View {
                 HStack(spacing: 5) {
                     Circle().fill(Ink.teal).frame(width: 7, height: 7)
                     Text("\(store.working) working").font(Ink.font(12, .semibold)).foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 20)) { _ in
+                if let next = store.nextMeeting {
+                    HStack(spacing: 4) {
+                        Image(systemName: "calendar").font(.system(size: 10, weight: .semibold))
+                        Text(Meeting.clock(next.start)).font(Ink.font(12, .semibold))
+                    }
+                    .foregroundStyle(Ink.quiet).frame(height: 28).contentShape(Rectangle()).shape("cal").help(next.title)
                 }
             }
         }
@@ -173,7 +184,7 @@ private struct RowView: View {
                 HStack(spacing: 7) {
                     Badge(row: row).opacity(row.isQuiet ? 0.6 : 1)
                     VStack(alignment: .leading, spacing: 1) {
-                        if news != nil { Text((store.answers[row.id]?.count ?? 0) > 1 ? "\(row.title) · \(store.answers[row.id]!.count) answers" : row.title).font(Ink.font(11, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true) }
+                        if news != nil { Text(store.fresh(row).count > 1 ? "\(row.title) · \(store.fresh(row).count) answers" : row.title).font(Ink.font(11, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true) }
                         Text(CardView.plain(news ?? row.title)).font(Ink.font(13, row.isQuiet ? .semibold : .bold)).foregroundStyle(.white.opacity(row.isQuiet ? 0.7 : 1)).fixedSize(horizontal: false, vertical: true)
                     }.multilineTextAlignment(.leading)
                 }.contentShape(Rectangle())
@@ -189,11 +200,82 @@ private struct RowView: View {
 private struct Dismiss: View {
     let row: ThreadRow
     let action: () -> Void
-    private var words: String { row.kind == .finished ? "Mark read" : "Not now: back tomorrow at 9:00am" }
+    var body: some View { Cross(row.kind == .finished ? "Mark read" : "Not now: back tomorrow at 9:00am", action: action) }
+}
+
+private struct Cross: View {
+    let words: String, action: () -> Void
+    init(_ words: String, action: @escaping () -> Void) { self.words = words; self.action = action }
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 22, height: 22).contentShape(Rectangle())
         }.buttonStyle(.plain).help(words).accessibilityLabel(words)
+    }
+}
+
+private struct StartedByThread: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Open Piglet yourself, just once").font(Ink.font(14, .bold)).foregroundStyle(.white)
+            Text("A thread started this copy, so Threadbear takes your answers for an agent’s. Quit it, then double-click it in Finder.").font(Ink.font(12.5)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+            Word("Quit and show it in Finder", .main) {
+                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }
+            }
+        }
+        .padding(13).frame(width: 340, alignment: .leading).pill("reopen", radius: 18, edge: Ink.orange, width: 2)
+    }
+}
+
+private struct PullRows: View {
+    @ObservedObject var store: Store
+    private static let few = 3
+    var body: some View {
+        ForEach(store.pullsOpen ? store.pulls.prefix(10) : store.pulls.prefix(Self.few)) { p in
+            if store.openPull == p.id { card(p) } else { row(p) }
+        }
+        if store.pulls.count > Self.few {
+            Quiet(store.pullsOpen ? "Fewer pull requests" : "\(store.pulls.count - Self.few) more pull requests") { store.pullsOpen.toggle() }.padding(.horizontal, 12).pill("pulls", radius: 13)
+        }
+    }
+
+    private func badge(_ p: PullRequest) -> some View {
+        Image(systemName: p.reviewed ? "checkmark.bubble.fill" : "arrow.triangle.pull").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+            .frame(width: 22, height: 22).background(Circle().fill(Ink.badge(p.place)))
+    }
+
+    private func row(_ p: PullRequest) -> some View {
+        HStack(spacing: 7) {
+            Button { store.picked = nil; store.openPull = p.id } label: {
+                HStack(spacing: 7) {
+                    badge(p)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(p.verdict) · \(p.place)").font(Ink.font(11, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
+                        Text(p.title).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+                    }.multilineTextAlignment(.leading)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Cross("Set aside") { store.setAside(p) }
+        }
+        .padding(4).pill(p.id, edge: Ink.orange.opacity(0.7))
+    }
+
+    private func card(_ p: PullRequest) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Button { store.openPull = nil } label: {
+                    HStack(spacing: 7) { badge(p); Text("\(p.verdict) · \(p.place)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Spacer(minLength: 0)
+                Cross("Set aside") { store.setAside(p) }
+            }
+            Text(p.title).font(Ink.font(15, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+            Flow(spacing: 7) {
+                Word(p.reviewed ? "Have a thread say what’s left" : "Have a thread review it", .main) { store.startThread(on: p) }
+                Word("Open on GitHub ↗", .link) { NSWorkspace.shared.open(p.url) }
+            }
+        }
+        .padding(13).frame(width: 400, alignment: .leading).pill(p.id, radius: 18, edge: Ink.orange, width: 2)
     }
 }
 
@@ -248,7 +330,8 @@ private struct CardView: View {
             }
             if let card, case .approval(let a) = card.kind { ApprovalBody(store: store, card: card, approval: a) }
             if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if severalAsks { AskList(store: store, row: row) } else { answers }
-            if row.kind != .card, let exchanges = store.answers[row.id], !exchanges.isEmpty {
+            let exchanges = store.fresh(row)
+            if row.kind != .card, !exchanges.isEmpty {
                 Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
                 Answers(store: store, row: row, exchanges: exchanges)
             }
@@ -352,7 +435,7 @@ private struct FinishedCard: View {
     private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
 
     var body: some View {
-        let exchanges = store.answers[row.id] ?? []
+        let exchanges = store.fresh(row)
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 7) {
             Button { store.picked = nil } label: {
@@ -402,8 +485,12 @@ private struct Answers: View {
     let exchanges: [Exchange]
 
     var body: some View {
+        let read = store.alreadyRead(row), showRead = store.readOpen.contains(row.id)
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(exchanges) { e in
+            if !read.isEmpty {
+                Quiet(showRead ? "Hide what you’ve read" : "Show \(read.count) you’ve read") { if showRead { store.readOpen.remove(row.id) } else { store.readOpen.insert(row.id) } }
+            }
+            ForEach((showRead ? read : []) + exchanges) { e in
                 let open = store.isOpen(e, row)
                 VStack(alignment: .leading, spacing: 5) {
                     Button { store.toggle(e, row) } label: {
@@ -593,7 +680,7 @@ private struct CalendarRow: View {
         if store.calendarHidden { EmptyView() } else if calendar.access == .granted {
             TimelineView(.periodic(from: .now, by: 20)) { context in
                 let day = Meeting.today(calendar.meetings, now: context.date, dayEnd: Calendar.current.startOfDay(for: context.date).addingTimeInterval(86_400))
-                if let next = day.first { row(next, rest: Array(day.dropFirst()), now: context.date) }
+                if let next = day.first, store.showsCalendar(next, now: context.date) { row(next, rest: Array(day.dropFirst()), now: context.date) }
             }
         } else {
             HStack(spacing: 7) {
@@ -628,6 +715,7 @@ private struct CalendarRow: View {
                         Image(systemName: store.dayOpen ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 22, height: 22).contentShape(Rectangle())
                     }.buttonStyle(.plain).help("The rest of today")
                 }
+                Cross("Put the calendar away") { store.closeCalendar(m) }
             }
             if calendar.declining.contains(m.id), !store.dayOpen { undo(m).padding(.leading, 39).padding(.bottom, 4) }
             if store.dayOpen, opens {
@@ -651,7 +739,7 @@ private struct CalendarRow: View {
                 .padding(.leading, 39).padding(.top, 2).padding(.bottom, 7)
             }
         }
-        .padding(.leading, 4).padding(.trailing, joins || opens ? 4 : 12).padding(.vertical, 4)
+        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4)
         .pill("calendar", edge: alarm ? Ink.orange : .white.opacity(0.1), width: alarm ? 2 : 1)
     }
 

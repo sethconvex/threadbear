@@ -25,7 +25,7 @@ enum Main {
         let testing = args.contains("--smoke") || args.contains("--samples")
         let store = Store(client: SignIn.client(testing: testing), testing: testing)
         panel = StripPanel(store: store)
-        if !testing { updater = Updater(store: store) }
+        if !testing { try? FileManager.default.removeItem(at: StripPanel.stayShut); updater = Updater(store: store) }
         if args.contains("--smoke") { panel?.smoke() }
         panel?.orderFrontRegardless()
         app.run()
@@ -68,6 +68,9 @@ enum Pictures {
         shot("30-answers", dir) { $0.picked = "s7" }
         shot("31-several-asks", dir) { $0.picked = "s9" }
         shot("32-several-picked", dir) { $0.picked = "s9"; let r = Samples.threads.first { $0.id == "s9" }!; $0.pickAsk("Only a count", 0, r); $0.pickAsk("Yes", 1, r) }
+        shot("35-read", dir) { $0.poseRead("s7", upTo: Samples.answers["s7"]![1].seq); $0.picked = "s7" }
+        shot("33-pull", dir) { $0.openPull = Samples.pulls[0].id; $0.pose(talk: nil, meetings: [meetings[1]]) }
+        shot("34-started-by-thread", dir) { $0.startedByThread = true }
         shot("29-earlier-read", dir) { $0.restOpen = true; $0.picked = "s6" }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }

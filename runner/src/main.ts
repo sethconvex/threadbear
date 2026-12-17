@@ -28,6 +28,7 @@ import { startArchivedWorktreeSweep, startBorrowSweep } from './runner/worktrees
 import { win32Helper } from './win32-helper.ts';
 import { RELEASE, markConfigStop, markGoodLater, onStopRequest, onSupervisorGone, ownCheckout, readRelease, readState, requestHandover, supervised, takeRollbackNotice, tellLaunchListening } from './release.ts';
 import { PatchTrust } from './patch-trust.ts';
+import { openPiglet } from './piglet.ts';
 import type { RunnerUpdates } from './runner.ts';
 import { dropScheduled, outsideElsewhere, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, processRegistryProof, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, taskRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
 import { RunnerUpdater, releaseTreeAt, releaseTreeAtAsync } from './update.ts';
@@ -2723,6 +2724,7 @@ async function main(): Promise<void> {
     frozenClis.start();
     keepAwake.start();
     macScreen?.start();
+    if (supervised() && cfg.home === defaultHome() && !box && !copyOfReal) openPiglet(log);
     connectors.start();
     if (!box) spareWeek.start();
     if (!box && !copyOfReal) {

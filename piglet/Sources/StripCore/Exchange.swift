@@ -2,7 +2,7 @@ import Foundation
 
 public struct Exchange: Identifiable, Equatable, Sendable {
     public var id: String
-    var seq: Int
+    public var seq: Int
     public var asked: [String]
     public var reply: Reply
     public var gist: String
