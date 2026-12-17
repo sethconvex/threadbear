@@ -47,26 +47,47 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { let fine = self.store.sample ? await self.micsStay() : true; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
+    }
+
+    /// Layout comes late on a busy Mac, so wait until it has stopped changing.
+    private func settle() async {
+        var last: [String: CGRect]?, same = 0
+        for _ in 0..<60 where same < 3 {
+            try? await Task.sleep(for: .milliseconds(30))
+            same = shapes == last ? same + 1 : 0
+            last = shapes
+        }
+    }
+
+    private func pillStays() async -> Bool {
+        var row = ThreadRow(id: "tall", title: "Many questions")
+        row.waitState = "needsYou"; row.asksSeq = 1
+        row.asks = [Ask(action: String(repeating: "A long question that goes on. ", count: 60), options: (1...14).map { "Answer \($0)" })]
+        store.poseOnly(row)
+        await settle()
+        let pill = shapes["hit:pill"], fine = pill.map { $0.minY >= 0 && $0.minY < 20 } == true
+        print("pill stays put: \(fine)", pill?.origin ?? "gone")
+        return fine
     }
 
     private func micsStay() async -> Bool {
         var still = true, presses = 0
         for open in [nil] + store.rows.map({ Optional($0.id) }) {
             store.restOpen = true; store.pillHovered = true; store.picked = open
-            try? await Task.sleep(for: .milliseconds(150))
+            await settle()
             let before = shapes.filter { $0.key.hasPrefix("mic:") }
             for (mic, at) in before {
                 presses += 1
                 for phase in [Store.Phase.listening, .confirming("A long answer that runs over more than one line, because people talk for longer than they type.")] {
                     store.pose(talk: .init(threadId: String(mic.dropFirst(4)), phase: phase))
-                    try? await Task.sleep(for: .milliseconds(60))
+                    await settle()
                     if shapes[mic].map({ $0 != at }) ?? (phase == .listening) { still = false; print("moved:", mic, "open:", open ?? "none", at.origin, shapes[mic]?.origin ?? "gone") }
                 }
                 store.pose(talk: nil)
-                try? await Task.sleep(for: .milliseconds(60))
+                await settle()
             }
         }
         print("mics stay put: \(still), \(presses) presses")
@@ -98,6 +119,7 @@ final class StripPanel: NSPanel {
         let top = saved ?? NSPoint(x: v.minX, y: v.maxY)
         let x = min(max(top.x, v.minX), v.maxX - 200), y = min(max(top.y, v.minY + 120), v.maxY)
         setFrame(NSRect(x: x, y: y - 900, width: 440, height: 900), display: true)
+        store.room = min(900, y - v.minY)
     }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -105,7 +127,7 @@ final class StripPanel: NSPanel {
     override func sendEvent(_ e: NSEvent) {
         switch e.type {
         case .leftMouseDown:
-            if let id = hit("mic:") { press = .mic; store.micDown(String(id.dropFirst(4))); return }
+            if let id = hit("mic:"), id == "mic:" + Store.newThread || hit("hit:pill") == nil { press = .mic; store.micDown(String(id.dropFirst(4))); return }
             if hit("cal") != nil { if let next = store.nextMeeting { store.toggleCalendar(next) }; return }
             if hit("grip") != nil { press = .grip(mouse: NSEvent.mouseLocation, origin: frame.origin, moved: false); return }
         case .leftMouseDragged:

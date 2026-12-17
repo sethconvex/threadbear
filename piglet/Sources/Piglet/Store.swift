@@ -79,7 +79,9 @@ final class Store: ObservableObject {
         let first = needing.prefix(Self.maxRows)
         return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
     }
-    var openId: String? { (shown.contains { $0.id == picked } ? picked : pulls.contains { $0.id == openPull } ? nil : shown.first { $0.kind != .finished }?.id) }
+    var openId: String? { shown.contains { $0.id == picked } ? picked : nil }
+    /// How tall the strip can be where it is. A taller one scrolls under the pill, which has to stay reachable to fold it.
+    @Published var room: CGFloat?
 
     init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
@@ -351,10 +353,18 @@ final class Store: ObservableObject {
         }
     }
 
+    @Published private var askPages: [String: Int] = [:]
+    func askPage(_ row: ThreadRow) -> Int {
+        let open = row.asks.indices.filter { !row.asks[$0].ticked }
+        return askPages[askKey(row)].flatMap { open.contains($0) ? $0 : nil } ?? open.first ?? 0
+    }
+    func turn(_ row: ThreadRow, to i: Int) { askPages[askKey(row)] = i }
     private func askKey(_ row: ThreadRow) -> String { "asks \(row.id) \(row.asksSeq ?? 0)" }
     func askPicks(_ row: ThreadRow) -> [Int: String] { row.kind == .ask ? (picks[askKey(row)] ?? [:]).compactMapValues(\.first) : [:] }
     func pickAsk(_ option: String, _ i: Int, _ row: ThreadRow) {
         picks[askKey(row), default: [:]][i] = askPicks(row)[i] == option ? [] : [option]
+        let picked = askPicks(row), open = row.asks.indices.filter { !row.asks[$0].ticked }
+        if picked[i] != nil, let next = (open.filter { $0 > i } + open.filter { $0 < i }).first(where: { picked[$0] == nil }) { askPages[askKey(row)] = next }
     }
     func sendPicks(_ row: ThreadRow) {
         let answer = answer(row, "")
@@ -534,6 +544,7 @@ final class Store: ObservableObject {
     func takeBack() { let undo = undoFlash; flash = nil; undoFlash = nil; undo?() }
 
     func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
+    func poseOnly(_ row: ThreadRow) { threads = [row.id: row]; rows = []; talk = nil; refresh(); picked = row.id }
     func poseReply(_ id: String, _ text: String) { answers[id] = Exchange.waiting(in: [["type": "assistant.text", "text": text], ["type": "turn.completed", "seq": 1]], seenSeq: 0) }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
         self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen; calendarOpen = dayOpen

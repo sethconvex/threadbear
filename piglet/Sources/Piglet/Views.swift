@@ -44,6 +44,20 @@ struct StripView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Pill(store: store)
+            if store.room == nil { list } else {
+                ViewThatFits(in: .vertical) { list; ScrollView(showsIndicators: false) { list } }
+            }
+        }
+        .padding(8)
+        .frame(width: 440, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: store.room == nil)
+        .frame(maxHeight: store.room, alignment: .top)
+        .coordinateSpace(name: "strip")
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 5) {
             if let phase = store.newTalk { NewThreadCard(store: store, phase: phase) }
             CallCard(store: store, calls: store.calls)
             if store.startedByThread { StartedByThread() }
@@ -73,11 +87,7 @@ struct StripView: View {
                 .padding(.leading, 12).padding(.trailing, store.undoFlash == nil ? 12 : 4).padding(.vertical, store.undoFlash == nil ? 6 : 4).pill("flash", radius: 14)
             }
         }
-        .padding(8)
-        .frame(width: 440, alignment: .leading)
-        .fixedSize()
-        .coordinateSpace(name: "strip")
-        .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private func thread(_ row: ThreadRow) -> some View {
@@ -317,11 +327,16 @@ private struct CardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
-                Badge(row: row)
-                Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
-                    .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
+                Button { store.picked = nil } label: {
+                    HStack(spacing: 7) {
+                        Badge(row: row)
+                        Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
+                            .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                        Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet)
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Fold")
                 if canDismiss {
-                    Spacer(minLength: 0)
                     Dismiss(row: row) { store.dismiss(row) }
                 }
             }
@@ -402,7 +417,15 @@ private struct AskList: View {
     var body: some View {
         let picks = store.askPicks(row), asked = store.asked(row), open = row.asks.indices.filter { !row.asks[$0].ticked }
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(open, id: \.self) { i in
+            let i = store.askPage(row), at = open.firstIndex(of: i) ?? 0
+            if open.count > 1 {
+                HStack(spacing: 4) {
+                    page("chevron.left", "The question before") { store.turn(row, to: open[(at + open.count - 1) % open.count]) }
+                    Text("\(at + 1) of \(open.count)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).monospacedDigit()
+                    page("chevron.right", "The next question") { store.turn(row, to: open[(at + 1) % open.count]) }
+                }.padding(.leading, -6).padding(.bottom, -8)
+            }
+            if row.asks.indices.contains(i) {
                 let ask = row.asks[i]
                 VStack(alignment: .leading, spacing: 6) {
                     let explained = ask.options.indices.contains { ask.note($0) != nil }
@@ -427,6 +450,14 @@ private struct AskList: View {
                 Text("Hold the mic to answer").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
         }
+    }
+}
+
+private extension AskList {
+    func page(_ symbol: String, _ words: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 24, height: 22).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(words).accessibilityLabel(words)
     }
 }
 
