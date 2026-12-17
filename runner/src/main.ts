@@ -1334,6 +1334,7 @@ async function main(): Promise<void> {
       // logins sealed to this runner's secrets key, set up in accounts/.
       // A box's login is its cloud token, so not there.
       ...(box ? {} : { loginsSealKey: () => runner.secrets.publicKey(), loginsShare: (logins: { email: unknown; box: unknown }[], sentAt: number) => takeSharedLogins(logins, sentAt) }),
+      ...(box ? {} : { instructions }),
       // The main Mac's Screen switch and open button for this Mac (screen.ts).
       ...(screen.supported ? { screenSet: (on: boolean, sentAt: number) => screen.set(on, sentAt), screenToken: (key: string) => screen.token(key, syncRunnerId) } : {}),
       // A box's one thread, under its own id, in its clone, on its one login.

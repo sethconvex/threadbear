@@ -207,3 +207,45 @@ test('a connection stops working when the browser sign-in that allowed it is rev
   // An id that was never a token, as an API key made for some other user id would carry.
   await assert.rejects(call(s.ctx, mcpThreads.list, { tokenId: 'owner' }), ended);
 });
+
+test('the standing instructions are read and replaced through the main Mac, and the answer is what its runner saved', async () => {
+  const s = await setup();
+  // A runner with its own key isn't the main Mac, even when it was seen last.
+  await s.ctx.db.insert('runners', { runnerId: 'bruce0000001', name: 'Bruce', version: 'v', startedAt: 'x', draining: false, threadCount: 9, lastSeenAt: Date.now(), byOwner: false });
+  const { commandId } = await call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId, text: 'Write plainly.' });
+  const c = s.rows('commands').find((r) => r._id === commandId)!;
+  assert.deepEqual(
+    { runnerId: c.runnerId, threadId: c.threadId, kind: c.kind, args: c.args, issuerTokenId: c.issuerTokenId },
+    { runnerId: LAPTOP, threadId: undefined, kind: 'instructions', args: { action: 'set', text: 'Write plainly.' }, issuerTokenId: s.tokenId },
+  );
+  const now = () => call(s.ctx, mcpThreads.instructionsNow, { tokenId: s.tokenId, commandId });
+  assert.deepEqual(await now(), { state: 'pending' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: true, result: JSON.stringify({ instructions: { text: 'Write plainly.\n' } }) });
+  assert.deepEqual(await now(), { state: 'done', text: 'Write plainly.\n', changed_outside: false });
+  // The text it was sent isn't kept once it's done.
+  assert.equal(s.rows('commands').find((r) => r._id === commandId)!.args.text, undefined);
+
+  const read = await call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId });
+  assert.deepEqual(s.rows('commands').find((r) => r._id === read.commandId)!.args, { action: 'get' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId: read.commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId: read.commandId, ok: true, result: JSON.stringify({ instructions: { text: 'edited', outside: true } }) });
+  assert.deepEqual(await call(s.ctx, mcpThreads.instructionsNow, { tokenId: s.tokenId, commandId: read.commandId }), { state: 'done', text: 'edited', changed_outside: true });
+
+  await assert.rejects(call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId, text: 'x'.repeat(20_001) }), /at most 20,000 characters/);
+  const other = await s.ctx.db.insert('tokens', { hash: 'h2', name: 'Safari', kind: 'browser', createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  await assert.rejects(call(s.ctx, mcpThreads.instructionsNow, { tokenId: other, commandId }), /No such request/);
+  await s.ctx.db.patch(s.tokenId, { revokedAt: Date.now() });
+  await assert.rejects(call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId, text: 'hi' }), /has ended/);
+});
+
+test('changing the standing instructions is refused when there is no main Mac, and a runner\'s refusal is passed on', async () => {
+  const s = await setup();
+  const laptop = s.rows('runners').find((r) => r.runnerId === LAPTOP)!;
+  const { commandId } = await call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId, text: '' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: false, note: "This runner doesn't keep standing instructions." });
+  assert.deepEqual(await call(s.ctx, mcpThreads.instructionsNow, { tokenId: s.tokenId, commandId }), { state: 'failed', note: "This runner doesn't keep standing instructions." });
+  await s.ctx.db.patch(laptop._id, { byOwner: false });
+  await assert.rejects(call(s.ctx, mcpThreads.instructions, { tokenId: s.tokenId }), /can't find the main Mac/);
+});

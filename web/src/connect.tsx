@@ -21,7 +21,7 @@ import { api } from '../../convex/_generated/api';
 import { go } from './route';
 import { day } from './format';
 
-const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages and start threads' };
+const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages, start threads and change your standing instructions' };
 
 function Page({ children }: { children: ReactNode }) {
   return (
@@ -135,7 +135,7 @@ function Consent({ token, requestId }: { token: string; requestId: string }) {
           <li key={s.name}>{s.description}</li>
         ))}
       </ul>
-      {canSend ? <p className="muted small">A message it sends is acted on by that thread’s agent, with that thread’s access to your computer. A thread it starts has the access your new threads normally get.</p> : null}
+      {canSend ? <p className="muted small">A message it sends is acted on by that thread’s agent, with that thread’s access to your computer. A thread it starts has the access your new threads normally get. Standing instructions it saves are given to every thread.</p> : null}
       <p className="muted small">
         The name is the agent’s own word for itself. {request.redirectHost ? <>Allowing sends you back to <b>{request.redirectHost}</b>. </> : null}
         Only allow this if you started connecting an agent yourself just now.

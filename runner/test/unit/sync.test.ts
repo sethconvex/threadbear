@@ -771,6 +771,7 @@ test('the uploader never follows a redirect with the bytes, nor posts them in th
 import { BUTTONS_API_VERSION, COMMAND_ATTEMPT_API_VERSION, LOGIN_NOTES_API_VERSION, MESSAGE_CHARS, PLAN_API_VERSION, PLAN_CHARS, toMessageDoc, toolLine, inputSummary, WokeRows, WOKE_BY_API_VERSION, type Command, type MessageDoc } from '../../src/sync.ts';
 import { remoteAllowRefused, remoteCardShowsAll } from '../../src/tools.ts';
 import { applyShared, sharedFolders } from '../../src/login-share.ts';
+import { InstructionsStore } from '../../src/instructions.ts';
 
 type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]; push: (value: unknown) => void; applied: string[]; landed: Call[] };
 
@@ -871,6 +872,7 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
         applied.push(`commands ${id}`);
         return h.runner.threadCommands(id);
       },
+      instructions: new InstructionsStore({ home: h.cfg.home, token: 'signing-key', publish: (n) => applied.push(n.method) }),
       pressButton: (id, buttonId) => {
         applied.push(`press ${id} ${buttonId}`);
         return h.runner.pressButton(id, buttonId);
@@ -4581,6 +4583,24 @@ test('the phone asks for a thread\'s slash commands: the list goes back as the c
   assert.equal(done.args.ok, true);
   const list = JSON.parse(done.args.result as string) as { name: string }[];
   assert.deepEqual(list.map((c) => c.name), ['model', 'effort', 'compact', 'deslop']);
+  await sync.stop();
+});
+
+test('commands: the MCP server reads and replaces the standing instructions through the store Settings uses', async () => {
+  const { sync, calls, push, applied } = setupFull({ apiVersion: BACKEND_API_VERSION });
+  sync.start();
+  await sync.flushNow();
+  const finished = (id: string) => calls.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === id)!.args;
+  push([{ commandId: 'i1', kind: 'instructions', args: { action: 'get' }, createdAt: 1 }]);
+  await tick(20);
+  assert.deepEqual(JSON.parse(finished('i1').result as string), { instructions: { text: '' } });
+  push([{ commandId: 'i2', kind: 'instructions', args: { action: 'set', text: 'Write plainly.\r\n' }, createdAt: 2 }]);
+  await tick(20);
+  assert.deepEqual(JSON.parse(finished('i2').result as string), { instructions: { text: 'Write plainly.\n' } });
+  assert.ok(applied.includes('instructions.updated'));
+  push([{ commandId: 'i3', kind: 'instructions', args: { action: 'set' }, createdAt: 3 }]);
+  await tick(20);
+  assert.deepEqual([finished('i3').ok, finished('i3').note], [false, 'action is "get", or "set" with text']);
   await sync.stop();
 });
 

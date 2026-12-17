@@ -1,11 +1,13 @@
 // What the MCP server's tools (mcp.ts) do to threads: list_threads calls
 // `list`, read_thread calls `read`, send_message calls `send` and then polls
-// `sent`, and create_thread calls `create` and then polls `created`. All internal, so only mcp.ts reaches them, after the MCP
+// `sent`, create_thread calls `create` and then polls `created`, and
+// get_standing_instructions and set_standing_instructions call `instructions`
+// and then poll `instructionsNow`. All internal, so only mcp.ts reaches them, after the MCP
 // component has checked the caller's token and scope. Each takes `tokenId`,
 // the browser sign-in that allowed the connection (mcp.ts, "Who a connection
 // acts for"), and refuses once that sign-in is revoked or has expired. They read and write
 // what the phone's API does (phone.ts): the mirror's thread and message rows,
-// and a `send` or `create` row in `commands` for a runner to apply.
+// and a `send`, `create` or `instructions` row in `commands` for a runner to apply.
 //
 // Results are shaped for a model to read: few fields, snake_case, and a cap
 // on how much text one call returns.
@@ -13,7 +15,7 @@ import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { checkPhoneToken, pageLimit } from './lib';
-import { mainRunner, messagePage, projectOwners, queue, stripThread } from './phone';
+import { mainMac, mainRunner, messagePage, projectOwners, queue, stripThread } from './phone';
 
 // The tools' names for the mirror's three views (schema.ts `views`).
 const LISTS = { inbox: 'inbox', hibernating: 'hibernating', archived: 'den' } as const;
@@ -319,5 +321,48 @@ export const created = internalQuery({
     if (c.state === 'failed') return { state: 'failed' as const, ...(c.note ? { note: c.note } : {}) };
     if (c.state !== 'done') return { state: 'pending' as const };
     return { state: 'started' as const, ...(c.resultThreadId ? { thread_id: c.resultThreadId, ...threadUrl(c.resultThreadId) } : {}) };
+  },
+});
+
+// Kept on the main Mac alone, so they're read and changed through its runner,
+// whose InstructionsStore signs them as Settings does.
+export const instructions = internalMutation({
+  args: { tokenId: v.string(), text: v.optional(v.string()) },
+  returns: v.object({ commandId: v.id('commands') }),
+  handler: async (ctx, { tokenId, text }) => {
+    const issuer = await liveToken(ctx, tokenId);
+    if (text !== undefined && text.length > SEND_MAX) throw new ConvexError('Standing instructions are at most 20,000 characters.');
+    const runnerId = await mainMac(ctx);
+    if (!runnerId) throw new ConvexError("Threadbear can't find the main Mac, where the standing instructions are kept.");
+    return { commandId: await queue(ctx, issuer, runnerId, 'instructions', undefined, text === undefined ? { action: 'get' } : { action: 'set', text }) };
+  },
+});
+
+export const instructionsResult = v.object({
+  state: v.union(v.literal('pending'), v.literal('done'), v.literal('failed')),
+  note: v.optional(v.string()),
+  text: v.optional(v.string()),
+  // The file isn't what was last saved, so no agent is given it.
+  changed_outside: v.optional(v.boolean()),
+});
+
+export const instructionsNow = internalQuery({
+  args: { tokenId: v.string(), commandId: v.id('commands') },
+  returns: instructionsResult,
+  handler: async (ctx, { tokenId, commandId }) => {
+    const issuer = await liveToken(ctx, tokenId);
+    const c = await ctx.db.get('commands', commandId);
+    if (!c || c.kind !== 'instructions' || c.issuerTokenId !== issuer) throw new ConvexError('No such request for the standing instructions.');
+    if (c.state === 'failed') return { state: 'failed' as const, ...(c.note ? { note: c.note } : {}) };
+    if (c.state !== 'done') return { state: 'pending' as const };
+    let now: { instructions?: { text?: unknown; outside?: unknown } } | null = null;
+    try {
+      now = c.result ? JSON.parse(c.result) : null;
+    } catch {
+      now = null;
+    }
+    const text = now?.instructions?.text;
+    if (typeof text !== 'string') return { state: 'failed' as const, note: "The main Mac's runner didn't say what the standing instructions are." };
+    return { state: 'done' as const, text, changed_outside: now?.instructions?.outside === true };
   },
 });

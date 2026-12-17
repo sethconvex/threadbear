@@ -21,6 +21,7 @@ import { wakeNote } from './wake-note.ts';
 import type { PoolBackend } from './shared-pools.ts';
 import type { SharedPool } from './pools.ts';
 import type { SharedReading } from './usage.ts';
+import type { StandingInstructions } from './instructions.ts';
 import { isSealed, type Sealed } from './secrets.ts';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -952,6 +953,7 @@ export type CommandHost = {
   // thread packed, sealed and uploaded, then boxSaved. Absent elsewhere,
   // where a `save` is refused.
   save?: (threadId: string) => Promise<unknown>;
+  instructions?: { status(): StandingInstructions; set(text: string): StandingInstructions };
 };
 
 export type SyncDeps = {
@@ -6877,6 +6879,12 @@ export class ConvexSync {
         if (!host.threadCommands) throw new Error("This runner can't list a thread's commands for the phone.");
         const r = (await host.threadCommands(needThread())) as { commands?: unknown[] } | undefined;
         return { result: r?.commands ?? [] };
+      }
+      case 'instructions': {
+        if (!host.instructions) throw new Error("This runner doesn't keep standing instructions.");
+        if (a.action === 'get') return { result: { instructions: host.instructions.status() } };
+        if (a.action !== 'set' || typeof a.text !== 'string') throw new Error('action is "get", or "set" with text');
+        return { result: { instructions: host.instructions.set(a.text) } };
       }
       case 'save': {
         // A box's thread, saved out of the box before it sleeps or is

@@ -336,8 +336,12 @@ type StandingInstructions = {
   Edit, MultiEdit, Write or Codex patch of either always asks, with no "Always
   allow" ("Agent writes that run as code"). A shell write that gets past Auto's
   classifier, or any write on Full access, trips the signature instead.
-- **Who can call it.** Only a client holding the runner's token. The agent
-  tools have no such method, and neither the backend nor another runner can
+- **Who can call it.** A client holding the runner's token, and on the main
+  Mac an `instructions` command from the backend, which only the hosted MCP
+  server's `get_standing_instructions` and `set_standing_instructions` queue
+  (convex-backend.md, "The MCP server"; Seth asked for it on 17 Dec 2026).
+  It goes through the same `InstructionsStore.set`. A box refuses it. The
+  agent tools in a thread have no such method, and another runner can't
   reach it: `relay.ts` and `sync.ts` pass only the methods they list.
 - **The limit.** Writing them takes the runner's token, however it's done. A
   Full access agent runs as Mike, so one that sets out to can read

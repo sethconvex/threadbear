@@ -1,6 +1,6 @@
 // Threadbear as an MCP server, so an agent outside it (claude.ai, Claude
 // Code in a terminal, Claude Desktop) can list threads, read them, send
-// them messages and start new ones. The server is `https://<deployment>.convex.site/mcp`;
+// them messages, start new ones and read or change the standing instructions. The server is `https://<deployment>.convex.site/mcp`;
 // http.ts registers its routes. docs/convex-backend.md, "The MCP server".
 //
 // @convex-dev/mcp does the protocol and the OAuth 2.1 sign-in that claude.ai
@@ -16,23 +16,24 @@
 // that allowed it. A message it sends is queued as issued by that token
 // (phone.ts `queue`), so the runner runs it only while that sign-in is good,
 // and revoking the browser in Settings stops the connection too.
-import { McpServer, tool } from '@convex-dev/mcp';
+import { McpServer, tool, type ToolCtx } from '@convex-dev/mcp';
 import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
 import { action, mutation, query, type ActionCtx } from './_generated/server';
 import { checkPhoneToken } from './lib';
 import { listTokens } from './tokens';
-import { createdResult, effort, readResult, sentResult, threadList } from './mcpThreads';
+import { createdResult, effort, instructionsResult, readResult, sentResult, threadList } from './mcpThreads';
 
 const READ = 'threads:read';
 const WRITE = 'threads:write';
 // What each scope lets a connection do, as the /connect page words it.
 const SCOPES = {
-  [READ]: 'See your threads and read their messages',
-  [WRITE]: 'Send messages to your threads and start new ones, which their agents act on',
+  [READ]: 'See your threads, read their messages, and read your standing instructions',
+  [WRITE]: 'Send messages to your threads and start new ones, which their agents act on, and change the standing instructions every thread is given',
 } as const;
 
 const CREATE_WAIT_SECONDS = 20;
+const INSTRUCTIONS_WAIT_SECONDS = 20;
 // send_message waits this long for the thread's reply unless told otherwise,
 // and never longer than WAIT_MAX_SECONDS: the whole wait is one HTTP action,
 // and an MCP client gives up on a tool call that takes too long.
@@ -48,7 +49,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
   title: 'Threadbear',
   version: '1.0.0',
   instructions:
-    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. Use create_thread to start a new one for work that no existing thread is doing. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
+    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. Use create_thread to start a new one for work that no existing thread is doing. get_standing_instructions and set_standing_instructions read and replace the instructions every thread is given. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
   consentUrl: `${process.env.CONVEX_SITE_URL}/connect`,
   // Only the redirect flow, which claude.ai and Claude Code use. The device
   // flow (an agent that can only make HTTP requests showing the user a
@@ -113,8 +114,36 @@ export const mcp: McpServer = new McpServer(components.mcp, {
         }
       },
     }),
+    get_standing_instructions: tool({
+      description:
+        "Read the user's standing instructions: the text Threadbear gives every agent in every thread, on every login, set in Settings > Instructions on their main Mac. `text` is \"\" when there are none. When `changed_outside` is true, the file was changed by something other than Settings or set_standing_instructions, so no agent is being given it, and `text` is what the file holds now. When `state` is pending, the Mac is asleep: try again later. When it is failed, `note` says why.",
+      args: {},
+      returns: instructionsResult,
+      annotations: { title: 'Read the standing instructions', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      scope: READ,
+      handler: (ctx, _args, user) => standingInstructions(ctx, user.userId, undefined),
+    }),
+    set_standing_instructions: tool({
+      description:
+        "Replace the user's standing instructions with `text`, only when the user asked. Every new session in every thread gets them, and running threads are told of the change before their next message, so this steers every agent the user has. It replaces the whole text: read it with get_standing_instructions first and send it back with your change. \"\" clears them. At most 20,000 characters. The answer is the text now saved. When `state` is pending, the Mac is asleep and saves it when it wakes: do not call this again for it. When it is failed, `note` says why.",
+      args: { text: v.string() },
+      returns: instructionsResult,
+      annotations: { title: 'Change the standing instructions', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      scope: WRITE,
+      handler: (ctx, args, user) => standingInstructions(ctx, user.userId, args.text),
+    }),
   },
 });
+
+async function standingInstructions(ctx: ToolCtx, tokenId: string, text: string | undefined) {
+  const { commandId } = await ctx.runMutation(internal.mcpThreads.instructions, { tokenId, ...(text !== undefined ? { text } : {}) });
+  const until = Date.now() + INSTRUCTIONS_WAIT_SECONDS * 1000;
+  for (;;) {
+    const now = await ctx.runQuery(internal.mcpThreads.instructionsNow, { tokenId, commandId });
+    if (now.state !== 'pending' || Date.now() + POLL_MS > until) return now;
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  }
+}
 
 // The component's own consent functions (McpServer.api) find the signed-in
 // user through ctx.auth, which this deployment doesn't use. So none of them

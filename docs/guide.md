@@ -2632,12 +2632,14 @@ A login's own `CLAUDE.md` or `AGENTS.md` still applies, and is the place
 for what's particular to that login or provider: this box is for what goes
 for all of them, without keeping several files in step.
 
-Only what you save in Settings counts. If anything else changes the file
-(an agent, say), no agent is given it, Threadbear warns you, and the box
-shows what the file holds so you can keep it or clear it. Agents can't
-change it for you, so ask one to draft some and paste them in yourself. On
-Full access an agent that goes after the runner's own key could still get
-past this, as it could with anything on your Mac.
+Only what you save in Settings counts, or what an agent you connected over
+MCP saves with `set_standing_instructions` (see "Claude and other agents
+outside Threadbear"). If anything else changes the file (a thread's agent,
+say), no agent is given it, Threadbear warns you, and the box shows what the
+file holds so you can keep it or clear it. A thread's own agent can't change
+them, so ask one to draft some and paste them in yourself, or ask a connected
+agent to save them. On Full access an agent that goes after the runner's own
+key could still get past this, as it could with anything on your Mac.
 
 ## Recipes
 <!-- slug: recipes -->
@@ -3221,9 +3223,11 @@ gets everything but those.
 Say you're in claude.ai on your phone and want to know how a thread on
 your Mac is getting on, or tell it to run the tests again. Claude can do
 that once it's connected to your Threadbear backend, which is also an MCP
-server. A connected agent has four tools: it lists your threads, reads a
-thread's messages, sends a thread a message and waits for the reply, and
-starts a new thread.
+server. A connected agent lists your threads, reads a thread's messages,
+sends a thread a message and waits for the reply, and starts a new thread.
+It can also read and replace your [standing instructions](#instructions),
+so you can say "add a rule that agents never write PR descriptions" without
+opening Settings.
 
 To connect one, open the website's gear menu and choose Connected agents
 (`/connect`). Copy the address there, which ends in `/mcp`, and add it to
@@ -3254,6 +3258,13 @@ that can try to talk it into sending a message.
 A connected agent sees the same copy of a thread your phone does: your
 messages and the agent's replies, with no tool output. If the thread's Mac
 is asleep, a sent message waits and goes when the Mac wakes.
+
+Standing instructions an agent saves go to your main Mac and are signed
+there as if you had saved them in Settings, so every new session gets them
+and running threads hear of the change before your next message. The agent
+replaces the whole text, so it reads it first and sends it back with its
+change. If the Mac is asleep, the change waits and is saved when it wakes.
+A read-only connection can read them but not change them.
 
 A thread it starts opens in your usual default folder, model and permission
 mode unless you told the agent a folder, model or effort. With several

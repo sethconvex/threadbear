@@ -349,8 +349,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   you click, open, choose and send in the app, never what you type; a file
   a day, each deleted after 30 days, left out of Time Machine and never
   sent anywhere; `desktop/gpui/src/activity.rs` writes them), and
-  with the standing instructions experiment on, `instructions.md`, which every
-  agent is given, and `instructions.sig`, which says Settings saved it). In `secrets/`, `asked/` holds the answers you
+  `instructions.md`, the standing instructions every agent is given, and
+  `instructions.sig`, which says Settings or a connected MCP agent's
+  `set_standing_instructions` saved it; that tool's text comes down from your
+  backend, and `get_standing_instructions` sends the file's text up to it). In `secrets/`, `asked/` holds the answers you
   type into an agent's secret card, one owner-only file each with a small
   script beside it that prints it for `sudo -A`, removed after 24 hours,
   and `secret-box.key` is the key your phone seals those answers to;

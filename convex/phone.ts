@@ -1690,6 +1690,13 @@ export async function mainRunner(ctx: QueryCtx): Promise<string> {
   return (await mainOwnerRunner(ctx, all, true)) ?? 'any';
 }
 
+// Asleep too, unlike mainRunner: the standing instructions live on this Mac alone.
+export async function mainMac(ctx: QueryCtx): Promise<string | undefined> {
+  const all: Doc<'runners'>[] = [];
+  for await (const r of ctx.db.query('runners')) all.push(r);
+  return mainOwnerRunner(ctx, all, false);
+}
+
 // The main Mac among these runners: heartbeating with the owner key, with
 // no live key of its own (lib.ts hasLiveKey: whatever its last heartbeat
 // said, a runner with a key isn't the main Mac), the most threads first.
@@ -1992,7 +1999,7 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // issuerTokenId so only that token can take it back (cancel), and so its
 // runner runs it only while that token is still good (commandSender.ts senderGone).
 // Each counts against SEND_LIMITS, checked before anything else here.
-export async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+export async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview' | 'instructions', threadId: string | undefined, args: Record<string, unknown>) {
   const limits = limitKeys('send', issuer, SEND_LIMITS);
   await withinLimits(ctx, limits, 'Too many sent');
   let n = 0;

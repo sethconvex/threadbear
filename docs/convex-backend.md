@@ -497,7 +497,7 @@ routes: `/mcp`, `/mcp/oauth/*` and the `/.well-known/` documents a client
 reads to find them. The guide's "Claude and other agents outside
 Threadbear" is the user's side.
 
-The server has four tools. Each calls an internal function in
+The server has six tools. Each calls an internal function in
 `convex/mcpThreads.ts`, which reads and writes the same rows as the
 phone's API.
 
@@ -527,11 +527,25 @@ phone's API.
   runner's default permission mode, and its first message is held to that
   mode. The runner leaves the first line out of the thread's title.
 
+- `get_standing_instructions()` and `set_standing_instructions({ text })`
+  call `mcpThreads:instructions`, which queues an `instructions` command
+  with `{ action: 'get' }` or `{ action: 'set', text }` for the main Mac
+  (`mainMac` in `phone.ts`: the owner key's runner with no key of its own,
+  asleep or not). That runner answers through its `InstructionsStore`, the
+  one Settings saves with, so a set is signed and running threads get
+  `instructions.updated`. `finishCommand` keeps the answer, `{ instructions:
+  { text, outside? } }`, as the command's `result`. The tool polls
+  `mcpThreads:instructionsNow` for up to 20 seconds: `state` is `pending`,
+  then `done` with `text` and `changed_outside`, or `failed` with the
+  runner's note. Only this command and Settings can sign the file; the relay
+  and the phone's API can't queue it.
+
 Results are in snake_case and each tool has a `returns` validator, which
 the component publishes as the tool's output schema and enforces.
 
-There are two scopes. `threads:read` covers the first two tools and
-`threads:write` covers `send_message` and `create_thread`, so a connection can be read-only. A
+There are two scopes. `threads:read` covers `list_threads`, `read_thread`
+and `get_standing_instructions`, and `threads:write` covers `send_message`,
+`create_thread` and `set_standing_instructions`, so a connection can be read-only. A
 call outside a connection's scopes gets HTTP 403.
 
 This deployment has one owner and no user accounts. The owner is whoever
