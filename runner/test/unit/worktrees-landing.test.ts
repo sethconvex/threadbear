@@ -11,6 +11,7 @@ import { CallerGate } from '../../src/rpc-gate.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { readToken } from '../../src/config.ts';
 import { nullLogger } from '../../src/log.ts';
+import { recordLandedMain } from '../../src/main-vouch.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { threadKey } from '../../src/rpc-auth.ts';
 import { spawnSync } from 'node:child_process';
@@ -534,17 +535,49 @@ test('land --expect-commit copes with commits already cherry-picked onto main', 
   assert.doesNotMatch(dropCap.out.join('\n'), /tb-land-pinned/);
 });
 
-test('land --expect-base refuses once main has moved', async () => {
-  const { main } = makeRepo();
-  // Finding #15: expectBase refuses if main moved after approval.
-  const tBase = makeBranch(main, 'expect-base');
-  commit(tBase.path, { 'base.txt': 'x\n' }, 'Base check');
-  const baseHead = sh(tBase.path, 'git rev-parse HEAD');
-  const oldMain = sh(main, 'git rev-parse refs/heads/main');
-  commit(main, { 'moved.txt': 'y\n' }, 'Main moved after approval');
-  const baseCap = capture();
-  assert.equal(await land({ ...tBase, check: 'true' }, { ...baseCap.opts, expectCommit: baseHead, expectBase: oldMain }), 1);
-  assert.match(baseCap.err.join('\n'), /main moved after approval/i);
+test('land --expect-base carries on past another landing, and asks again when main moved any other way', async () => {
+  const { root, main } = makeRepo();
+  const home = path.join(root, 'home');
+  const check = './check.sh --quick';
+  commit(main, { 'check.sh': 'exit 0\n', 'setup.sh': 'exit 0\n' }, 'Scripts');
+  const approve = (name: string) => {
+    const t = makeBranch(main, name);
+    commit(t.path, { [`${name}.txt`]: 'x\n' }, `Add ${name}`);
+    return { t, expectCommit: sh(t.path, 'git rev-parse HEAD'), expectBase: sh(main, 'git rev-parse refs/heads/main') };
+  };
+  const landIt = async ({ t, ...expect }: ReturnType<typeof approve>) => {
+    const c = capture();
+    const ran = path.join(root, 'ran');
+    fs.rmSync(ran, { force: true });
+    const code = await land(t, { ...c.opts, ...expect, home, setup: './setup.sh', readCheck: async () => check, shell: ['/bin/sh', '-c', `touch '${ran}'; true`] });
+    return { code, ran: fs.existsSync(ran), text: [...c.out, ...c.err].join('\n') };
+  };
+  const vouch = () => recordLandedMain(home, main, sh(main, 'git rev-parse refs/heads/main'));
+
+  const behind = approve('behind');
+  commit(main, { 'other.txt': 'y\n' }, 'Another landing');
+  vouch();
+  const landed = await landIt(behind);
+  assert.equal(landed.code, 0, landed.text);
+  assert.equal(landed.ran, true, 'the check runs on the new main');
+  assert.ok(fs.existsSync(path.join(main, 'behind.txt')) && fs.existsSync(path.join(main, 'other.txt')));
+
+  const refused = async (name: string, move: () => void, why: RegExp) => {
+    const approved = approve(name);
+    move();
+    const tip = sh(main, 'git rev-parse refs/heads/main');
+    const r = await landIt(approved);
+    assert.equal(r.code, 1, name);
+    assert.match(r.text, /main moved after approval/);
+    assert.match(r.text, why);
+    assert.equal(r.ran, false, `${name}: nothing ran`);
+    assert.equal(sh(main, 'git rev-parse refs/heads/main'), tip);
+  };
+  await refused('unvouched', () => commit(main, { 'sneaky.txt': 'z\n' }, 'Moved by hand'), /didn't come from a landing/);
+  await refused('check-edit', () => { commit(main, { 'check.sh': 'exit 0 # new\n' }, 'Edit check'); vouch(); }, /check\.sh/);
+  await refused('setup-edit', () => { commit(main, { 'setup.sh': 'exit 0 # new\n' }, 'Edit setup'); vouch(); }, /setup\.sh/);
+  await refused('rewound', () => { sh(main, 'git reset -q --hard HEAD~1 && git commit -q --allow-empty -m Rewritten'); vouch(); }, /no longer has/);
+  await refused('patch-edit', () => { commit(main, { '.threadbear/patches/new.ts': 'export default {};\n' }, 'Edit patches'); vouch(); }, /\.threadbear\/patches\/new\.ts/);
 });
 
 test('land --expect-commit is not fooled by a tag named main', async () => {
@@ -663,7 +696,7 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   const mainMoveRes = await mainMoveReq;
   assert.equal(mainMoveRes.ok, false);
   assert.match(mainMoveRes.text, /main moved while waiting for approval/i);
-  assert.equal(commands.length, 1, 'landRun must not run when main moved during approval');
+  assert.equal(commands.length, 1, 'landRun must not run when main moved by hand during approval');
   // Next card sees main's check.sh edit since merge-base and warns in title + warning.
   trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
   const mainCheckReq = h.runner.requestLand(thread.id, { commit: head });
@@ -675,6 +708,17 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   await mainCheckReq;
   sh(main, `git reset --hard ${mainBeforeOk}`);
 
+  const otherLandReq = h.runner.requestLand(thread.id, { commit: head });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 7, 'seventh card');
+  const cardOther = h.events(thread.id).filter((e) => e.type === 'approval.requested')[6] as { approvalId: string };
+  commit(main, { 'other.txt': 'landed\n' }, 'Another landing');
+  recordLandedMain(h.home, main, sh(main, 'git rev-parse refs/heads/main'));
+  h.runner.respondApproval({ threadId: thread.id, approvalId: cardOther.approvalId, decision: 'allow' });
+  assert.equal((await otherLandReq).ok, true);
+  assert.equal(commands.length, 2);
+  assert.match(commands[1].command, new RegExp(`--expect-base ${mainBeforeOk}`), 'the landing is told the main that was approved');
+  sh(main, `git reset --hard ${mainBeforeOk}`);
+
   // 4. Branch modifying .threadbear/ (including Unicode filename that git quotes without -z, a rename out of .threadbear/, and a shadowing tag named main) is refused before any card.
   commit(w.path, { '.threadbear/patches/café.ts': 'export default {};\n' }, 'Touch patch folder');
   const patchHead = sh(w.path, 'git rev-parse HEAD');
@@ -682,7 +726,7 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   const patchRes = await h.runner.requestLand(thread.id, { commit: patchHead });
   assert.equal(patchRes.ok, false);
   assert.match(patchRes.text, /\.threadbear\//);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'approval.requested').length, 6, 'no card shown for .threadbear/ changes');
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'approval.requested').length, 7, 'no card shown for .threadbear/ changes');
   sh(w.path, 'git tag -d main');
   sh(w.path, `git reset --hard ${head}`);
 

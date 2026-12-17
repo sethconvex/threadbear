@@ -8,7 +8,7 @@ import type { Action, EventBody } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
-import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, type MadeWorktree, preflightLand, previewFormatChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { approvalLapsed, cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, type MadeWorktree, preflightLand, previewFormatChanges, readPlainFile, realpath, sameSubfolder, scriptsRunBy, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
 import { untrustedGit } from '../safe-git.ts';
 import { isMainVouched } from '../main-vouch.ts';
 import { landRefusal } from '../follow-origin.ts';
@@ -735,6 +735,7 @@ export const worktreesPart = {
     };
 
     let approvedMainSha = '';
+    let approvedCommands: (string | undefined)[] = [];
     let resolvedCheckFrom = '';
     const worktreePatchSubdir = (): string => {
       if (w.patchFile && !path.isAbsolute(w.patchFile)) {
@@ -834,6 +835,7 @@ export const worktreesPart = {
       }
       const check = trustedPatch?.check;
       const setup = trustedPatch?.setup;
+      approvedCommands = [check, setup];
       // Also inspect changes brought in from main when rebasing (mergeBase..mainSha)
       // so edits committed to mainCheckout's check/setup scripts cannot hide behind
       // the branch's three-dot diff (#15).
@@ -846,11 +848,8 @@ export const worktreesPart = {
         }
         mainChangedFiles = mainDiff.stdout.split('\0').filter(Boolean);
       }
-      const commandTargets = [check, setup]
-        .filter((c): c is string => Boolean(c))
-        .flatMap((c) => c.split(/\s+/).map((tok) => tok.replace(/^['"]|['"]$/g, '').replace(/^\.\//, '')).filter(Boolean));
       const allRebasedFiles = [...new Set([...changedFiles, ...mainChangedFiles])];
-      const modifiedCheckFiles = allRebasedFiles.filter((f) => commandTargets.some((t) => f === t || path.posix.basename(f) === t));
+      const modifiedCheckFiles = scriptsRunBy([check, setup], allRebasedFiles);
       const count = Number(countStr) || 0;
       const commits = count > 10 && logLines ? `${logLines}\n… and ${count - 10} more` : (logLines ?? '');
       const filesSummary = changedFiles.length > 15
@@ -901,8 +900,11 @@ export const worktreesPart = {
       return { ok: false, exitCode: 1, text: `The worktree changed while waiting for approval (${afterMismatch}), so nothing ran. Run tb land again.` };
     }
     const mainAfter = await gitText(['rev-parse', '--verify', 'refs/heads/main']);
-    if (!mainAfter || mainAfter !== approvedMainSha) {
-      return { ok: false, exitCode: 1, text: `main moved while waiting for approval (expected ${approvedMainSha.slice(0, 9)}, found ${mainAfter?.slice(0, 9) ?? '?'}), so nothing ran. Run tb land again.` };
+    const lapsed = mainAfter
+      ? await approvalLapsed(w.mainCheckout, { home: this.cfg.home, mainCheckout: w.mainCheckout, approved: approvedMainSha, now: mainAfter, commands: async () => approvedCommands })
+      : "it couldn't be read";
+    if (lapsed) {
+      return { ok: false, exitCode: 1, text: `main moved while waiting for approval (expected ${approvedMainSha.slice(0, 9)}, found ${mainAfter?.slice(0, 9) ?? '?'}), and ${lapsed}, so nothing ran. Run tb land again.` };
     }
     const checkDirInMainAfter = resolvedCheckFrom ? path.join(w.mainCheckout, resolvedCheckFrom) : lookupDirInMain();
     try {
