@@ -117,14 +117,22 @@ final class StripPanel: NSPanel {
         m.addItem(withTitle: "Open Threadbear", action: #selector(openApp), keyEquivalent: "").target = self
         let c = m.addItem(withTitle: "Show Calendar", action: #selector(toggleCalendar), keyEquivalent: "")
         c.target = self; c.state = store.calendarHidden ? .off : .on
+        let n = m.addItem(withTitle: "Offer to Take Notes on Calls", action: #selector(toggleCalls), keyEquivalent: "")
+        n.target = self; n.state = store.calls.off ? .off : .on
+        let p = m.addItem(withTitle: "Pause Music and Video While I Talk", action: #selector(toggleMedia), keyEquivalent: "")
+        p.target = self; p.state = store.mediaPlays ? .off : .on
         let l = m.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         l.target = self; l.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        m.addItem(withTitle: "Show Call Transcripts", action: #selector(openCalls), keyEquivalent: "").target = self
         if Main.updater?.failed != nil { m.addItem(withTitle: "Couldn’t Update: See Why", action: #selector(openLog), keyEquivalent: "").target = self }
         m.addItem(.separator())
         m.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
         m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
     @objc private func openLog() { NSWorkspace.shared.open(Updater.log) }
+    @objc private func toggleCalls() { store.calls.off.toggle() }
+    @objc private func toggleMedia() { store.mediaPlays.toggle() }
+    @objc private func openCalls() { store.calls.showFolder() }
     @objc private func openApp() { store.open(nil) }
     @objc private func toggleCalendar() { store.calendarHidden.toggle() }
     @objc private func toggleLogin() {

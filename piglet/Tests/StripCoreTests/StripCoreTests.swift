@@ -199,7 +199,7 @@ final class StripCoreTests: XCTestCase {
 
     func testReplyMarkdown() {
         let b = Reply.parse("# Top\n\nOne\ntwo\n\n- a\n  more\n2. b\n\n```sh\nls\n\nrm\n```\n| x | y |\n|---|---|\n![Shot](/a.png)\n```html\n<p>\n```")
-        XCTAssertEqual(b.map(\.text), ["Top", "One two", "a more", "b", "ls\n\nrm", "x · y", "(A picture: Shot.)", "(A drawing: open the thread to see it.)"])
+        XCTAssertEqual(b.map(\.text), ["Top", "One two", "a more", "b", "ls\n\nrm", "x · y", "Shot", "(A drawing: open the thread to see it.)"])
         XCTAssertEqual(b[3].look, .bullet("2."))
     }
 
@@ -216,5 +216,52 @@ final class StripCoreTests: XCTestCase {
         try await client.call("threads.markSeen", ["threadId": "t4", "seq": 9])
         for _ in 0..<30 where last == nil { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertEqual(last?.wantsYou(), false)
+    }
+
+    func testPicturesInAReply() {
+        let blocks = Reply.parse("Here it is.\n\n![Before](/tmp/a.png) ![After](</tmp/b c.jpg>)\n\n![Run it](/tmp/page.html)\n![Far](https://example.com/x.png)\n![Enc](file:///tmp/d%20e.png)")
+        XCTAssertEqual(blocks.map(\.look), [.text, .picture(path: "/tmp/a.png"), .picture(path: "/tmp/b c.jpg"), .text, .text, .picture(path: "/tmp/d e.png")])
+        XCTAssertEqual(blocks[3].text, "(A picture: Run it.)")
+        let reply = Reply(events: [["type": "assistant.text", "text": "Done.\n\n![One](/tmp/a.png)\n\n![Two](/tmp/b.png)\n\nMore."]])!
+        XCTAssertEqual(reply.shown(open: false).count, 2)
+        XCTAssertTrue(reply.folds)
+        XCTAssertEqual(reply.shown(open: true).count, 4)
+        XCTAssertFalse(reply.isTooLong)
+    }
+
+    func testPicksTheChromeProfile() {
+        let state = #"{"profile":{"info_cache":{"Default":{"user_name":"me@home.example"},"Profile 1":{"user_name":"Me@Work.example"},"Profile 2":{"user_name":""},"../x":{"user_name":"a@b.example"}}}}"#
+        let all = Chrome.profiles(localState: Data(state.utf8))
+        XCTAssertEqual(all.map(\.folder), ["Default", "Profile 1"])
+        XCTAssertEqual(Chrome.profile(for: "ME@work.example", in: all)?.folder, "Profile 1")
+        XCTAssertEqual(Chrome.profile(for: "team@work.example", in: all)?.folder, "Profile 1")
+        XCTAssertNil(Chrome.profile(for: "team@elsewhere.example", in: all))
+        XCTAssertNil(Chrome.profile(for: "team@work.example", in: all + [.init(folder: "Profile 3", account: "other@work.example")]))
+        XCTAssertEqual(Chrome.profiles(localState: Data("{".utf8)), [])
+    }
+
+    func testWhatIsACall() {
+        XCTAssertEqual(Call.service(URL(string: "https://meet.google.com/abc-defg-hij?authuser=0")!), "Google Meet")
+        XCTAssertNil(Call.service(URL(string: "https://meet.google.com/landing")!))
+        XCTAssertEqual(Call.service(URL(string: "https://us02web.zoom.us/wc/123/join")!), "Zoom")
+        XCTAssertNil(Call.service(URL(string: "https://notzoom.us/j/123")!))
+        let apps = [Call.App(pid: 5, bundleId: "com.google.Chrome", path: "/Applications/Google Chrome.app"), Call.App(pid: 6, bundleId: "com.google.Chrome.beta", path: nil)]
+        XCTAssertEqual(Call.owner(pid: 9, bundleId: "com.google.Chrome.helper", path: nil, responsible: nil, apps: apps)?.pid, 5)
+        XCTAssertEqual(Call.owner(pid: 9, bundleId: "com.google.Chrome.beta.helper", path: nil, responsible: nil, apps: apps)?.pid, 6)
+        XCTAssertEqual(Call.owner(pid: 9, bundleId: nil, path: nil, responsible: 5, apps: apps)?.pid, 5)
+        XCTAssertNil(Call.owner(pid: 9, bundleId: "org.other", path: nil, responsible: nil, apps: apps))
+    }
+
+    func testTranscript() {
+        let began = Date(timeIntervalSince1970: 0)
+        var t = Transcript(call: Call(pid: 1, bundleId: "us.zoom.xos", app: "Zoom", since: began), began: began)
+        XCTAssertFalse(Transcript.hasWords(t.text()))
+        t.add([.init(start: 0, length: 0.4, text: "I"), .init(start: 0.5, length: 0.4, text: "will"), .init(start: 1, length: 0.3, text: "fix it"), .init(start: 1.3, length: 0, text: "."), .init(start: 9, length: 1, text: "Today.")], from: began.addingTimeInterval(30), .me)
+        t.add([.init(start: 0, length: 3, text: "Can you fix the login page today please")], from: began.addingTimeInterval(20), .them)
+        t.add([.init(start: 0, length: 3, text: "can you fix the login page today please")], from: began.addingTimeInterval(21), .me)
+        t.missing = ["half a minute"]
+        XCTAssertEqual(t.text(timeZone: TimeZone(identifier: "UTC")!), "Zoom call\nZoom, Thursday 1 January 1970, 00:00\nMissing: half a minute\n\n[00:00:20] Them: Can you fix the login page today please\n[00:00:30] Me: I will fix it.\n[00:00:39] Me: Today.\n")
+        XCTAssertTrue(Transcript.hasWords(t.text()))
+        XCTAssertEqual(Transcript.title(of: t.text()), "Zoom call")
     }
 }

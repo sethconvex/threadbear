@@ -23,14 +23,16 @@ final class Store: ObservableObject {
     @Published private(set) var started: String?
     @Published var meetingFirst = false
     @Published var dayOpen = false
+    @Published var mediaPlays = UserDefaults.standard.bool(forKey: "mediaPlays") { didSet { if !sample { UserDefaults.standard.set(mediaPlays, forKey: "mediaPlays"); setMedia() } } }
     @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { if !sample { UserDefaults.standard.set(collapsed, forKey: "collapsed") } } }
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
 
-    var idle: Bool { talk == nil && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
+    var idle: Bool { talk == nil && !calls.busy && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
 
     let voice = Voice()
     let calendar: CalendarSource
+    let calls: CallNotes
     let sample: Bool
 
     private var threads: [String: ThreadRow] = [:]
@@ -64,10 +66,19 @@ final class Store: ObservableObject {
     var hiddenCount: Int { rows.count - shown.count }
     var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first { $0.kind != .finished }?.id) }
 
-    init(client: RunnerClient?, liveCalendar: Bool = true) {
+    init(client: RunnerClient?, testing: Bool = false, liveCalendar: Bool = true) {
         self.client = client
         sample = client == nil
         calendar = CalendarSource(live: liveCalendar)
+        calls = CallNotes(live: client != nil && !testing)
+        if !sample, !testing { setMedia() }
+        calendar.say = { [weak self] in self?.say($0) }
+        calls.meetings = { [weak calendar] in calendar?.meetings ?? [] }
+        calls.startThread = { [weak self] title, text in
+            guard let client = self?.client, self?.connection == .connected else { throw RunnerError.notConnected }
+            // Other people's words are in the transcript, so its thread mustn't start on Full access.
+            return (try await client.call("threads.create", ["title": title, "text": text, "permissionMode": "auto"])["thread"] as? [String: Any])?["id"] as? String
+        }
         if let client {
             client.onState = { [weak self] s in self?.connection = s; if s == .connected { self?.load() } }
             client.onNotification = { [weak self] in self?.hear($0, $1) }
@@ -80,6 +91,11 @@ final class Store: ObservableObject {
             refresh()
         }
         clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards() } }
+    }
+
+    private func setMedia() {
+        voice.media = mediaPlays ? nil : Media()
+        voice.media?.hint = { [weak self] words in Task { @MainActor in self?.say(words) } }
     }
 
     private func load() {
@@ -392,6 +408,7 @@ final class Store: ObservableObject {
     }
 
     func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
+    func poseReply(_ id: String, _ text: String) { replies[id] = Reply(events: [["type": "assistant.text", "text": text]]) }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
         self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen
     }

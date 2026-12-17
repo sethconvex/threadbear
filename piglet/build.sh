@@ -22,8 +22,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Hold the mic on a thread to answer it by voice.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Hold the mic on a thread to answer it by voice. Records your side of a call when you ask for notes.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Turns what you say into text, on this Mac.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Pauses music and video while you hold the mic, and sees when a browser tab is a call.</string>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Shows your next meeting, with a Join button when it starts.</string>
 </dict></plist>
 PLIST

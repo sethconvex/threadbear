@@ -19,6 +19,7 @@ final class Voice: ObservableObject {
         }
     }
 
+    var media: Media?
     private let engine = AVAudioEngine()
     private let recognizer = SFSpeechRecognizer(locale: .current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -51,6 +52,7 @@ final class Voice: ObservableObject {
         req.taskHint = .dictation
         request = req
         try listen(req, recording: true)
+        media?.pause()
         // A Bluetooth headset changes the input format as it switches to its mic, which silences the tap.
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -100,6 +102,7 @@ final class Voice: ObservableObject {
     }
 
     private func stopMic() {
+        media?.resume()
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         engine.inputNode.removeTap(onBus: 0)

@@ -2,7 +2,7 @@ import Foundation
 
 public struct Reply: Equatable, Sendable {
     public struct Block: Equatable, Sendable {
-        public enum Look: Equatable, Sendable { case text, heading, bullet(String), code }
+        public enum Look: Equatable, Sendable { case text, heading, bullet(String), code, picture(path: String) }
         public var look: Look, text: String
     }
     public var blocks: [Block]
@@ -25,15 +25,31 @@ public struct Reply: Equatable, Sendable {
     }
 
     public static func rows(_ blocks: [Block]) -> Int {
-        blocks.reduce(0) { $0 + $1.text.components(separatedBy: "\n").reduce(0) { $0 + max(1, ($1.count + columns - 1) / columns) } }
+        blocks.reduce(0) { total, b in
+            if case .picture = b.look { return total + pictureRows }
+            return total + b.text.components(separatedBy: "\n").reduce(0) { $0 + max(1, ($1.count + columns - 1) / columns) }
+        }
     }
-    public var folds: Bool { Self.rows(blocks) > Self.foldedRows }
-    public var isTooLong: Bool { Self.rows(blocks) > Self.mostRows }
+    static let pictureRows = 11
+    public var folds: Bool { cut(open: false) }
+    public var isTooLong: Bool { cut(open: true) }
+    private func cut(open: Bool) -> Bool { shown(open: open).count < blocks.count || blocks.count == 1 && Self.rows(blocks) > (open ? Self.mostRows : Self.foldedRows + Self.pictureRows) }
     public func shown(open: Bool) -> [Block] {
-        let most = open ? Self.mostRows : Self.foldedRows
-        var used = 0
-        let fit = blocks.prefix { used += Self.rows([$0]); return used <= most }
+        var left = open ? Self.mostRows : Self.foldedRows, free = !open
+        let fit = blocks.prefix { b in
+            if case .picture = b.look, free { free = false; return true }
+            left -= Self.rows([b])
+            return left >= 0
+        }
         return Array(fit.isEmpty ? blocks.prefix(1) : fit)
+    }
+
+    static let pictureTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+    static func picture(_ alt: String, _ target: String) -> Block {
+        var path = target.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+        if path.hasPrefix("file://"), let url = URL(string: path) { path = url.path }
+        if path.hasPrefix("/"), pictureTypes.contains((path as NSString).pathExtension.lowercased()) { return Block(look: .picture(path: path), text: alt) }
+        return Block(look: .text, text: "(A picture: \(alt.isEmpty ? "open the thread to see it" : alt).)")
     }
 
     public static func parse(_ markdown: String) -> [Block] {
@@ -58,7 +74,10 @@ public struct Reply: Equatable, Sendable {
             if line.isEmpty { joins = false; continue }
             if line.count > 2, Set(line).isSubset(of: ["-", "*", "_", "|", ":", " "]), !line.contains(where: \.isLetter) { joins = false; continue }
             if let m = line.firstMatch(of: #/^#{1,6}\s+(.+)$/#) { add(.heading, String(m.1)); joins = false; continue }
-            if let m = line.firstMatch(of: #/^!\[([^\]]*)\]\([^)]*\)$/#) { add(.text, "(A picture: \(m.1.isEmpty ? "open the thread to see it" : String(m.1)).)"); joins = false; continue }
+            if line.wholeMatch(of: #/(!\[[^\]]*\]\((<[^>]*>|[^)]*)\)\s*)+/#) != nil {
+                for m in line.matches(of: #/!\[([^\]]*)\]\((<[^>]*>|[^)]*)\)/#) { out.append(picture(String(m.1), String(m.2))) }
+                joins = false; continue
+            }
             if let m = line.firstMatch(of: #/^([-*+]|\d+[.)])\s+(.+)$/#) { add(.bullet(m.1.first!.isNumber ? String(m.1) : "•"), String(m.2)); joins = true; continue }
             if line.hasPrefix("|") {
                 add(.text, line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " · ")); joins = false; continue

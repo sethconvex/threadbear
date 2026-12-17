@@ -14,6 +14,7 @@ final class CalendarSource: NSObject, ObservableObject, UNUserNotificationCenter
     private var timer: Timer?
     private var alerts: Set<String> = []
     private let live: Bool
+    var say: ((String) -> Void)?
 
     init(live: Bool) {
         self.live = live
@@ -78,9 +79,25 @@ final class CalendarSource: NSObject, ObservableObject, UNUserNotificationCenter
     func join(_ m: Meeting) {
         let hasZoom = URL(string: "zoommtg://").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } != nil
         guard let url = m.joinURL(hasZoom: hasZoom) else { return }
-        NSWorkspace.shared.open(url)
         joined.insert(m.id)
         scheduleAlerts()
+        let ws = NSWorkspace.shared, chrome = ws.urlForApplication(withBundleIdentifier: "com.google.Chrome")
+        guard url.scheme == "https", let account = m.account, let chrome, ws.urlForApplication(toOpen: url)?.standardizedFileURL == chrome.standardizedFileURL else { ws.open(url); return }
+        Task {
+            // Reading it can raise a macOS question, and Join shouldn't wait for that.
+            let state: Data?? = await within(seconds: 2) { done in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    done(try? Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Google/Chrome/Local State")))
+                }
+            }
+            guard let data = state ?? nil else { say?("Chrome’s profiles couldn’t be read, so this opened in the last one used."); ws.open(url); return }
+            guard let profile = Chrome.profile(for: account, in: Chrome.profiles(localState: data)) else { ws.open(url); return }
+            let c = NSWorkspace.OpenConfiguration()
+            c.arguments = ["--profile-directory=\(profile.folder)", url.absoluteString]
+            // A Chrome that is already running ignores arguments unless it's started again; it then hands them over.
+            c.createsNewApplicationInstance = true
+            do { _ = try await ws.openApplication(at: chrome, configuration: c) } catch { ws.open(url) }
+        }
     }
 
     private func scheduleAlerts(again: Bool = false) {

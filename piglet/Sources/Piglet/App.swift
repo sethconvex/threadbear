@@ -13,10 +13,17 @@ enum Main {
     static func main() {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--pictures"), args.indices.contains(i + 1) { return Pictures.write(to: URL(fileURLWithPath: args[i + 1])) }
+        if let i = args.firstIndex(of: "--hear"), args.indices.contains(i + 1) {
+            Task {
+                do { for l in Transcript.lines(try await CallSpeech.words(URL(fileURLWithPath: args[i + 1])), from: Date(timeIntervalSince1970: 0), .them) { print(Int(l.at.timeIntervalSince1970), l.text) }; exit(0) }
+                catch { print(error.localizedDescription); exit(1) }
+            }
+            return RunLoop.main.run()
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let testing = args.contains("--smoke") || args.contains("--samples")
-        let store = Store(client: SignIn.client(testing: testing))
+        let store = Store(client: SignIn.client(testing: testing), testing: testing)
         panel = StripPanel(store: store)
         if !testing { updater = Updater(store: store) }
         if args.contains("--smoke") { panel?.smoke() }
@@ -62,6 +69,20 @@ enum Pictures {
         shot("16-finished", dir) { $0.picked = "s5" }
         shot("17-finished-open", dir) { $0.picked = "s5"; $0.unfold(Samples.threads.last!) }
         startShots(dir)
+        callShots(dir)
+        let picture = dir.appendingPathComponent("17-finished-open.png").path
+        ReplyPicture.load(picture)
+        shot("24-picture", dir) { $0.picked = "s5"; $0.poseReply("s5", "The uploader card now folds long replies.\n\n![How a long reply looks now](\(picture))\n\nIt isn’t deployed yet.") }
+    }
+
+    private static func callShots(_ dir: URL) {
+        let now = Date(), call = Call(pid: 1, bundleId: "us.zoom.xos", app: "Zoom", title: "Planning with the docs team", since: now)
+        shot("18-call", dir) { $0.collapsed = true; $0.calls.pose(.asking(call)) }
+        shot("19-call-one-side", dir) { $0.collapsed = true; $0.calls.pose(.asking(call), hearsAll: false) }
+        shot("20-call-recording", dir) { $0.collapsed = true; $0.calls.pose(.recording(call, since: now.addingTimeInterval(-754), both: true)) }
+        shot("21-call-writing", dir) { $0.collapsed = true; $0.calls.pose(.writing(call.name)) }
+        shot("22-call-started", dir) { $0.collapsed = true; $0.calls.pose(.started(title: call.name, threadId: "x")) }
+        shot("23-call-unsent", dir) { $0.collapsed = true; $0.calls.pose(.unsent(file: dir, title: call.name, why: "Piglet closed before it could start a thread from this call.")) }
     }
 
     private static func startShots(_ dir: URL) {

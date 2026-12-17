@@ -6,7 +6,21 @@ Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applicat
 
 A thread that has finished, with a reply you haven't read, gets a blue row below the ones that need you. Click it to read the reply, tap one of the follow-ups it suggests, or hold the mic to write back. "Got it" marks it read, as opening it in Threadbear does.
 
+Pictures in a finished reply show in the card. Click one to open it in Preview.
+
+Music, and video in Chrome, Brave, Edge or Safari, pauses while you hold a mic and starts again when you let go. macOS asks once for each app. A browser also needs "Allow JavaScript from Apple Events" in its developer menu. Sound from a call is left alone.
+
+Join opens a meeting in the Chrome profile signed in to that event's calendar account, when Chrome is your default browser.
+
 An answer waits two seconds before it sends, with an Undo button. Later and Archive take effect at once. A message to a thread stopped on a permission card declines the card, so Piglet gives those threads no mic, only Open.
+
+## Calls
+
+When Zoom, Slack, FaceTime, Teams, Webex or a meeting page in a browser starts using the microphone, Piglet offers to take notes. Nothing is recorded before you press "Take notes". Then Piglet records your microphone and that app's sound in half-minute pieces, turns each into words on the Mac, and deletes the piece. Without the Screen Recording permission it hears only your side.
+
+When the call ends, or you press Stop, Piglet starts a thread that reads the transcript, writes notes, and starts up to five threads for work you took on. The words on a call aren't all yours, so that thread runs on Auto, never Full access, and is told to check with you before anything other people would see. Transcripts stay in `~/Library/Application Support/Piglet/Calls` until you delete them.
+
+Right-click Piglet to turn off the offer, or the pausing.
 
 ## Updates
 
@@ -24,5 +38,7 @@ node Tests/fake-runner/server.mjs 8899 "$home" &
 FAKE_RUNNER_PORT=8899 swift test
 PIGLET_TEST_HOME="$home" Piglet.app/Contents/MacOS/Piglet --smoke
 ```
+
+`Piglet.app/Contents/MacOS/Piglet --hear <sound file>` prints the words a call's recording would give.
 
 `Piglet.app/Contents/MacOS/Piglet --pictures <folder>` draws each state of the strip to a PNG.

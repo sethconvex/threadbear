@@ -45,6 +45,7 @@ struct StripView: View {
         VStack(alignment: .leading, spacing: 5) {
             Pill(store: store)
             if let phase = store.newTalk { NewThreadCard(store: store, phase: phase) }
+            CallCard(store: store, calls: store.calls)
             if !store.collapsed {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
                 ForEach(store.shown) { row in
@@ -348,6 +349,7 @@ private struct FinishedCard: View {
                 Text(verbatim: mark).font(Ink.font(13)).foregroundStyle(Ink.quiet)
                 words(b.text)
             }
+        case .picture(let path): ReplyPicture(path: path, caption: CardView.plain(b.text)).id(path)
         case .code:
             Text(verbatim: b.text).font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
@@ -541,7 +543,7 @@ private struct CalendarRow: View {
     }
 }
 
-private struct Word: View {
+struct Word: View {
     enum Look { case main, other, join, quiet, link }
     let text: String, look: Look, action: () -> Void
     init(_ text: String, _ look: Look, action: @escaping () -> Void) { self.text = text; self.look = look; self.action = action }
@@ -556,7 +558,7 @@ private struct Word: View {
     }
 }
 
-private struct Quiet: View {
+struct Quiet: View {
     let text: String, action: () -> Void
     init(_ text: String, action: @escaping () -> Void) { self.text = text; self.action = action }
     var body: some View {
@@ -564,7 +566,7 @@ private struct Quiet: View {
     }
 }
 
-private struct Flow: Layout {
+struct Flow: Layout {
     var spacing: CGFloat
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { place(proposal.width ?? 374, subviews).size }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
