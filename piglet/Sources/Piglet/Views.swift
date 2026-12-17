@@ -482,11 +482,13 @@ private struct CardView: View {
                 Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
                 Answers(store: store, row: row, exchanges: exchanges)
             }
-            HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
                 if severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
                 Quiet("Archive") { store.archive(row) }
-                Spacer(minLength: 0)
-                if store.canTalk(row) { Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3) }
+                if store.canTalk(row) {
+                    TypeLine(store: store, row: row).still(while: phase)
+                    Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3)
+                } else { Spacer(minLength: 0) }
             }
             if let phase { TalkLine(store: store, voice: store.voice, phase: phase) }
             if let why = store.errors[row.id] {
@@ -571,7 +573,7 @@ private struct AskList: View {
                 SendBar(words: asked.isEmpty ? what : what + ", and ask") { store.sendPicks(row) }
             } else if !asked.isEmpty { SendBar(words: "Ask what that means") { store.sendPicks(row) }
             } else if open.contains(where: { row.asks[$0].options.isEmpty }) {
-                Text("Hold the mic to answer").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+                Text("Type or hold the mic to answer").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
         }
     }
@@ -641,10 +643,10 @@ private struct FinishedCard: View {
                     }
                 }.still(while: phase)
             }
-            HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
                 Quiet("Open") { store.open(row.id) }
                 Quiet("Archive") { store.archive(row) }
-                Spacer(minLength: 0)
+                TypeLine(store: store, row: row).still(while: phase)
                 Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3)
             }
             if let phase { TalkLine(store: store, voice: store.voice, phase: phase) }
@@ -861,8 +863,24 @@ private struct SendBar: View {
     var body: some View {
         HStack(spacing: 9) {
             Word(words, .main, action: action)
-            Text("or hold the mic to add something").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+            Text("or add something below").font(Ink.font(12)).foregroundStyle(Ink.quiet)
         }
+    }
+}
+
+private struct TypeLine: View {
+    @ObservedObject var store: Store
+    let row: ThreadRow
+    @FocusState private var focused: Bool
+    var body: some View {
+        TextField("", text: Binding { store.draft(row.id) } set: { store.drafts[row.id] = $0 }, prompt: Text("Type a reply").foregroundColor(Ink.quiet), axis: .vertical)
+            .textFieldStyle(.plain).font(Ink.font(13)).foregroundStyle(.white).tint(Ink.lavender).lineLimit(1...8).focused($focused)
+            .onKeyPress(.return) { store.sendDraft(row); return .handled }
+            .padding(.horizontal, 10).padding(.vertical, 7).frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(.white.opacity(focused ? 0.16 : 0.09)))
+            .shape("type:" + row.id)
+            .onChange(of: store.typing) { _, on in if !on { focused = false } }
+            .accessibilityLabel("Type a reply to \(row.title)")
     }
 }
 

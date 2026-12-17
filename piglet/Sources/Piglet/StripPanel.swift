@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ServiceManagement
 import StripCore
 import SwiftUI
@@ -9,6 +10,7 @@ final class StripPanel: NSPanel {
     private var shapes: [String: CGRect] = [:]
     private var press: Press?
     private var monitors: [Any] = []
+    private var stops: AnyCancellable?
     private enum Press { case mic, grip(mouse: NSPoint, origin: NSPoint, moved: Bool) }
 
     init(store: Store) {
@@ -25,6 +27,7 @@ final class StripPanel: NSPanel {
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
         contentView = hosting
+        stops = store.$typing.dropFirst().sink { [weak self] on in if !on { DispatchQueue.main.async { if self?.store.typing == false { self?.stopTyping() } } } }
         place()
         let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
         monitors.append(NSEvent.addGlobalMonitorForEvents(matching: moves) { [weak self] _ in MainActor.assumeIsolated { self?.look() } } as Any)
@@ -47,7 +50,7 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
     }
@@ -62,20 +65,60 @@ final class StripPanel: NSPanel {
         }
     }
 
+    /// Never takes the keyboard: this runs while someone is working on the Mac.
+    private func typingSends() async -> Bool {
+        store.picked = "s1"
+        await settle()
+        guard let box = shapes["type:s1"], let mic = shapes["mic:s1"] else { print("typing sends: false, no box"); return false }
+        func mouse(_ type: NSEvent.EventType) -> NSEvent {
+            .mouseEvent(with: type, location: NSPoint(x: box.midX, y: frame.height - box.midY), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        typing = true; store.typing = true
+        NSApp.postEvent(mouse(.leftMouseUp), atStart: true)
+        super.sendEvent(mouse(.leftMouseDown))
+        await settle()
+        func key(_ c: String, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                sendEvent(.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)!)
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        for c in "Two" { await key(String(c)) }
+        await key("\r", 36, .shift)
+        for c in "lines" { await key(String(c)) }
+        await settle()
+        let still = shapes["mic:s1"] == mic, grew = shapes["type:s1"].map { $0.height > box.height } == true, typed = store.draft("s1")
+        await key("\r", 36)
+        await settle()
+        let sent = store.talk?.phase == .confirming("Two\nlines")
+        print("typing sends: \(sent), box grows: \(grew), mic stays: \(still)", typed.debugDescription, store.talk.map { "\($0.phase)" } ?? "nothing")
+        store.undo(); store.drafts = [:]; store.picked = nil
+        return sent && grew && still
+    }
+
     private func pillStays() async -> Bool {
         var row = ThreadRow(id: "tall", title: "Many questions")
         row.waitState = "needsYou"; row.asksSeq = 1
         row.asks = [Ask(action: String(repeating: "A long question that goes on. ", count: 60), options: (1...14).map { "Answer \($0)" })]
         store.poseOnly(row)
         await settle()
+        let alone = pillAtTop("tall card")
+        let call = Call(pid: 1, bundleId: "us.zoom.xos", app: "Zoom", title: "Planning with the docs team", since: .now)
+        store.calls.pose(.recording(call, since: .now, both: true))
+        await settle()
+        return pillAtTop("tall card during a call") && alone
+    }
+
+    private func pillAtTop(_ when: String) -> Bool {
         let pill = shapes["hit:pill"], fine = pill.map { $0.minY >= 0 && $0.minY < 20 } == true
-        print("pill stays put: \(fine)", pill?.origin ?? "gone")
+        print("pill stays put, \(when): \(fine)", pill?.origin ?? "gone")
         return fine
     }
 
     private func micsStay() async -> Bool {
         var still = true, presses = 0
         store.look = .bubbles
+        store.collapsed = false; store.calendarHidden = false
         for open in [nil] + store.rows.map({ Optional($0.id) }) {
             store.restOpen = true; store.pillHovered = true; store.picked = open
             await settle()
@@ -108,7 +151,25 @@ final class StripPanel: NSPanel {
         return still && presses > 0
     }
 
-    override var canBecomeKey: Bool { false }
+    private var typing = false
+    override var canBecomeKey: Bool { typing && !hidden }
+    private func startTyping() { typing = true; store.typing = true; makeKey() }
+    private func stopTyping() {
+        guard typing else { return }
+        typing = false; store.typing = false
+        makeFirstResponder(nil)
+        // Only leaving the screen gives the keyboard back to the app in front.
+        if isKeyWindow { orderOut(nil); orderFrontRegardless() }
+    }
+    override func resignKey() { super.resignKey(); if typing { typing = false; store.typing = false; makeFirstResponder(nil) } }
+    override func cancelOperation(_ sender: Any?) { stopTyping() }
+
+    /// An app with no menu bar has no Edit menu to give these their keys.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        let edits: [String: String] = ["x": "cut:", "c": "copy:", "v": "paste:", "a": "selectAll:", "z": "undo:", "Z": "redo:"]
+        if typing, e.modifierFlags.contains(.command), let name = e.charactersIgnoringModifiers.flatMap({ edits[$0] }), firstResponder?.tryToPerform(Selector(name), with: self) == true { return true }
+        return super.performKeyEquivalent(with: e)
+    }
 
     private func onScreen(_ r: CGRect) -> NSRect { NSRect(x: frame.minX + r.minX, y: frame.maxY - r.maxY, width: r.width, height: r.height) }
     private func hit(_ prefix: String) -> String? {
@@ -143,6 +204,7 @@ final class StripPanel: NSPanel {
     override func sendEvent(_ e: NSEvent) {
         switch e.type {
         case .leftMouseDown:
+            if hit("type:") != nil { startTyping() } else { stopTyping() }
             if let id = hit("mic:"), id == "mic:" + Store.newThread || hit("hit:pill") == nil { press = .mic; store.micDown(String(id.dropFirst(4))); return }
             if hit("cal") != nil { if let next = store.nextMeeting { store.toggleCalendar(next) }; return }
             if hit("grip") != nil { press = .grip(mouse: NSEvent.mouseLocation, origin: frame.origin, moved: false); return }
@@ -169,6 +231,8 @@ final class StripPanel: NSPanel {
             case nil: break
             }
         case .rightMouseDown: menu(e); return
+        case .keyDown where typing && e.keyCode == 36 && e.modifierFlags.contains(.shift):
+            if firstResponder?.tryToPerform(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), with: self) == true { return }
         default: break
         }
         super.sendEvent(e)

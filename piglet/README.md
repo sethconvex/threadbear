@@ -4,7 +4,7 @@ A thread stops and asks which layout to land. Piglet, a small strip that floats 
 
 Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applications` and opens it. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
 
-A thread that has finished with something you haven't read gets a blue row that says what came of it. Open it to see every answer since you last spoke, each under the message of yours it answers, so a later reply never buries an earlier one. When you send several messages while an agent works, Threadbear has it quote and answer each one, and Piglet pairs them up. A reply that doesn't is shown once, under all of them. A thread with several questions takes your pick for each, sent together; hold the mic to add words. Tick the follow-ups you want and send them together, or hold the mic to write back. The ? beside a follow-up or an answer asks the thread what it means. Asking about an answer leaves the question open.
+A thread that has finished with something you haven't read gets a blue row that says what came of it. Open it to see every answer since you last spoke, each under the message of yours it answers, so a later reply never buries an earlier one. When you send several messages while an agent works, Threadbear has it quote and answer each one, and Piglet pairs them up. A reply that doesn't is shown once, under all of them. A thread with several questions takes your pick for each, sent together; hold the mic to add words. Tick the follow-ups you want and send them together, or type under them or hold the mic to write back. Return sends, and Shift-Return starts a new line. The ? beside a follow-up or an answer asks the thread what it means. Asking about an answer leaves the question open.
 
 Pictures in a finished reply show in the card. Click one to open it in Preview.
 
@@ -36,7 +36,7 @@ A message to a thread stopped on a permission card declines the card, so Piglet 
 
 ## Calls
 
-When Zoom, Slack, FaceTime, Teams, Webex or a meeting page in a browser starts using the microphone, Piglet offers to take notes. Nothing is recorded before you press "Take notes". Then Piglet records your microphone and that app's sound in half-minute pieces, turns each into words on the Mac, and deletes the piece. Without the Screen Recording permission it hears only your side.
+When Zoom, Slack, FaceTime, Teams, Webex or a meeting page in a browser starts using the microphone, Piglet offers to take notes. Nothing is recorded before you press "Take notes". The arrow on the card shrinks it to one line while it records. Then Piglet records your microphone and that app's sound in half-minute pieces, turns each into words on the Mac, and deletes the piece. Without the Screen Recording permission it hears only your side.
 
 When the call ends, or you press Stop, Piglet starts a thread that reads the transcript, writes notes, and starts up to five threads for work you took on. The words on a call aren't all yours, so that thread runs on Auto, never Full access, and is told to check with you before anything other people would see. Transcripts stay in `~/Library/Application Support/Piglet/Calls` until you delete them.
 

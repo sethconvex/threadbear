@@ -20,8 +20,17 @@ struct CallCard: View {
                 }
             }
         case .starting(let call): line("ellipsis", Ink.quiet, "Starting notes: \(call.name)")
+        case .recording(_, let since, _) where calls.small:
+            Button { calls.small = false } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "record.circle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
+                    Text("Taking notes").small()
+                    Text(since, style: .timer).font(Ink.font(12, .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.85))
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet)
+                }.fixedSize().padding(.horizontal, 12).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(.plain).pill("call", radius: 14).help("Show the call")
         case .recording(let call, let since, let both):
-            card("record.circle.fill", call.name, nil, .red) {
+            card("record.circle.fill", call.name, nil, .red, fold: { sure = false; calls.small = true }) {
                 HStack(spacing: 6) {
                     Text("Taking notes").small()
                     Text(since, style: .timer).font(Ink.font(12, .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.85))
@@ -76,13 +85,19 @@ struct CallCard: View {
         .padding(.horizontal, 12).padding(.vertical, 7).pill("call")
     }
 
-    private func card(_ symbol: String, _ title: String, _ under: String?, _ edge: Color, @ViewBuilder _ rest: () -> some View) -> some View {
+    private func card(_ symbol: String, _ title: String, _ under: String?, _ edge: Color, fold: (() -> Void)? = nil, @ViewBuilder _ rest: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(edge)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(Ink.font(15, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
                     if let under { Text(under).font(Ink.font(13, .semibold)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true) }
+                }
+                if let fold {
+                    Spacer(minLength: 0)
+                    Button(action: fold) {
+                        Image(systemName: "chevron.up").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 26, height: 22).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Make it small").accessibilityLabel("Make it small")
                 }
             }
             rest()

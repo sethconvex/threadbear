@@ -14,6 +14,7 @@ final class CallNotes: ObservableObject {
     }
     @Published private(set) var phase: Phase = .none
     @Published private(set) var hearsAll = ScreenAccess.granted
+    @Published var small = UserDefaults.standard.bool(forKey: "callSmall") { didSet { if live { UserDefaults.standard.set(small, forKey: "callSmall") } } }
     @Published var off = UserDefaults.standard.bool(forKey: "callNotesOff") {
         didSet { if live { UserDefaults.standard.set(off, forKey: "callNotesOff") }; if off, case .asking = phase { rest() } else { listener?.recheck() } }
     }

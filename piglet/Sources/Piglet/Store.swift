@@ -19,6 +19,8 @@ final class Store: ObservableObject {
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var flash: String?
     @Published var picked: String? { didSet { if picked != oldValue { if let oldValue { left(oldValue) }; if picked != nil { openPull = nil }; fetchReplies() } } }
+    @Published var drafts: [String: String] = [:]
+    @Published var typing = false { didSet { if typing != oldValue, !typing { refresh() } } }
     @Published var restOpen = false { didSet { fetchReplies() } }
     @Published private(set) var undoFlash: (() -> Void)?
     @Published var pillHovered = false
@@ -45,7 +47,7 @@ final class Store: ObservableObject {
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue { if pointerInside { client?.hurry() } else { refresh() } } } }
 
-    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty || hasMarks($0) } }
+    var idle: Bool { talk == nil && !typing && drafts.keys.allSatisfy { draft($0).isEmpty } && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty || hasMarks($0) } }
 
     let voice = Voice()
     let calendar: CalendarSource
@@ -313,12 +315,12 @@ final class Store: ObservableObject {
 
     func refresh() {
         let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id) && !isOpenThere($0) && !($0.isQuiet && $0.lastSeq <= dropped[$0.id] ?? -1)) }.sorted(by: ThreadRow.inOrder)
-        let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
+        let next = Order.merge(shown: rows, target: target, hold: pointerInside || typing || talk != nil)
         if next != rows { rows = next }
         fetchReplies()
         let busy = threads.values.filter(\.working).count
         if busy != working { working = busy }
-        if !pointerInside, talk == nil {
+        if !pointerInside, !typing, talk == nil {
             let soon = meetings(Date()).contains { $0.canJoin(now: Date()) && !calendar.joined.contains($0.id) }
             if soon != meetingFirst { meetingFirst = soon }
         }
@@ -361,12 +363,28 @@ final class Store: ObservableObject {
             if words.isEmpty { talk?.phase = .failed("Didn’t catch that. Nothing was sent."); return }
             if t.threadId == Self.newThread { return confirm(.thread(words, careful: false), words, t.threadId) }
             guard let row = rows.first(where: { $0.id == t.threadId }) else { talk?.phase = .failed("That thread is gone. Nothing was sent.", words: words); return }
-            if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
+            let all = withDraft(words, row.id)
+            if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [all]], askedCard, row) }
             var from = row
             from.asksSeq = asked?.asksSeq
-            let answer = answer(from, words)
+            let answer = answer(from, all)
             confirm(.message(answer), answer.shown, row.id)
         }
+    }
+
+    func draft(_ id: String) -> String { (drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func withDraft(_ words: String, _ id: String) -> String { [draft(id), words].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+    func sendDraft(_ row: ThreadRow) {
+        let words = draft(row.id)
+        guard !words.isEmpty, canTalk(row) else { return }
+        switch talk?.phase {
+        case nil, .failed, .sent: break
+        default: return
+        }
+        typing = false
+        if let card = card(row), case .questions(let q) = card.kind { return reply(q, [0: [words]], card, row) }
+        let answer = answer(row, words)
+        confirm(.message(answer), answer.shown, row.id)
     }
 
     @Published private var askPages: [String: Int] = [:]
@@ -383,7 +401,7 @@ final class Store: ObservableObject {
         if picked[i] != nil, let next = (open.filter { $0 > i } + open.filter { $0 < i }).first(where: { picked[$0] == nil }) { askPages[askKey(row)] = next }
     }
     func sendPicks(_ row: ThreadRow) {
-        let answer = answer(row, "")
+        let answer = answer(row, draft(row.id))
         confirm(.message(answer), answer.shown, row.id)
     }
 
@@ -413,7 +431,8 @@ final class Store: ObservableObject {
     }
 
     func tap(_ option: String, _ row: ThreadRow) {
-        confirm(.message(Answer(row: row, words: option)), option, row.id)
+        let words = draft(row.id).isEmpty ? option : "\(option)\n\n\(draft(row.id))"
+        confirm(.message(Answer(row: row, words: words)), words, row.id)
     }
 
     /// Two seconds to take it back, because the strip floats over everything and a stray click
@@ -469,6 +488,7 @@ final class Store: ObservableObject {
                 try await client.call("approvals.respond", r.params)
             }
             talk?.phase = .sent(r.words)
+            drafts[r.threadId] = nil
             try? await Task.sleep(for: .seconds(1.2))
             cards[r.threadId]?.close(r.cardId)
             picks[r.cardId] = nil
@@ -499,6 +519,7 @@ final class Store: ObservableObject {
                 try await client.call("threads.send", a.params)
             }
             talk?.phase = .sent(a.shown)
+            drafts[a.threadId] = nil
             if let row = threads[a.threadId] { ticks[markKey(row)] = nil; asking[markKey(row)] = nil }
             markRead(a.threadId)
             hide(a.threadId)

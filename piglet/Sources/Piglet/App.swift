@@ -102,6 +102,7 @@ enum Pictures {
         shot("18-call", dir) { $0.collapsed = true; $0.calls.pose(.asking(call)) }
         shot("19-call-one-side", dir) { $0.collapsed = true; $0.calls.pose(.asking(call), hearsAll: false) }
         shot("20-call-recording", dir) { $0.collapsed = true; $0.calls.pose(.recording(call, since: now.addingTimeInterval(-754), both: true)) }
+        shot("41-call-small", dir) { $0.calls.pose(.recording(call, since: now.addingTimeInterval(-754), both: true)); $0.calls.small = true }
         shot("21-call-writing", dir) { $0.collapsed = true; $0.calls.pose(.writing(call.name)) }
         shot("22-call-started", dir) { $0.collapsed = true; $0.calls.pose(.started(title: call.name, threadId: "x")) }
         shot("23-call-unsent", dir) { $0.collapsed = true; $0.calls.pose(.unsent(file: dir, title: call.name, why: "Piglet closed before it could start a thread from this call.")) }
