@@ -18,6 +18,10 @@ An answer waits two seconds before it sends, with an Undo button.
 
 The next meeting's time sits in the top pill. Click it to open or put away the calendar row, which shows by itself from ten minutes before a meeting.
 
+Press ✕ on a meeting you're not going to, and the next one takes its place. It stays in your calendar.
+
+Right-click Piglet and choose Look for a quiet list, one thing at a time, or a bubble for each thread.
+
 Once you leave a finished thread you opened, its answers count as read, in Threadbear too. Next time they're folded under "you've read", and only newer ones show.
 
 Pull requests waiting for your review, and reviews of your own, have rows too. One you archived in Threadbear stays away until you're asked again. Opening a row lets you start a thread that reviews it and posts nothing, or open it on GitHub.

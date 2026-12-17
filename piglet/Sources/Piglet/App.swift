@@ -73,6 +73,11 @@ enum Pictures {
         shot("34-started-by-thread", dir) { $0.startedByThread = true }
         shot("36-row-listening", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .listening)) }
         shot("37-row-confirming", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .confirming("Write a brief note for the team. But don’t send it yet. Ask me first."))) }
+        for look in Look.allCases {
+            shot("look-\(look.rawValue)-1-rest", dir) { $0.look = look; $0.pose(talk: nil, meetings: [meetings[1]]) }
+            shot("look-\(look.rawValue)-2-hover", dir) { $0.look = look; $0.oneAt = look == .one ? 1 : 0; $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
+            shot("look-\(look.rawValue)-3-open", dir) { $0.look = look; $0.oneAt = look == .one ? 3 : 0; $0.picked = "s9"; $0.pose(talk: nil, meetings: [meetings[1]]) }
+        }
         shot("38-carry-on", dir) { s in s.picked = "s7"; let r = s.rows.first { $0.id == "s7" }!, next = s.answers["s7"]!.last!.reply.next; s.tick(next[0], r, one: false); s.tick(next[1], r, one: false); s.askAbout(next[2], r) }
         shot("39-ask-about", dir) { s in s.picked = "s1"; s.askAbout("Cards", s.rows.first { $0.id == "s1" }!) }
         shot("40-several-ask-about", dir) { s in s.picked = "s9"; let r = s.rows.first { $0.id == "s9" }!; s.pickAsk("Only a count", 0, r); s.askAbout(r.asks[1].action, r) }
@@ -112,7 +117,7 @@ enum Pictures {
 
     private static func shot(_ name: String, _ dir: URL, _ pose: (Store) -> Void) {
         let store = Store(client: nil, liveCalendar: false)
-        store.collapsed = false; store.calendarHidden = false
+        store.look = .bubbles; store.collapsed = false; store.calendarHidden = false
         pose(store)
         let r = ImageRenderer(content: StripView(store: store, calendar: store.calendar).padding(10).background(Color(white: 0.86)))
         r.scale = 2

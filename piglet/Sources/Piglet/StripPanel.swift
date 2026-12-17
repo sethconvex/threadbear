@@ -90,6 +90,19 @@ final class StripPanel: NSPanel {
                 await settle()
             }
         }
+        for look in [Look.list, .one] {
+            store.look = look; store.picked = nil
+            await settle()
+            for (mic, at) in shapes where mic.hasPrefix("mic:") {
+                presses += 1
+                store.pose(talk: .init(threadId: String(mic.dropFirst(4)), phase: .listening))
+                await settle()
+                if shapes[mic] != at { still = false; print("moved:", mic, "look:", look.rawValue, at.origin, shapes[mic]?.origin ?? "gone") }
+                store.pose(talk: nil)
+                await settle()
+            }
+        }
+        store.look = .bubbles
         print("mics stay put: \(still), \(presses) presses")
         return still && presses > 0
     }
@@ -107,6 +120,8 @@ final class StripPanel: NSPanel {
         let on = hit("hit:") != nil
         if ignoresMouseEvents == on { ignoresMouseEvents = !on }
         if store.pointerInside != on { store.pointerInside = on }
+        let over = shapes.first { $0.key.hasPrefix("hit:") && $0.key != "hit:list" && onScreen($0.value).contains(NSEvent.mouseLocation) }.map { String($0.key.dropFirst(4)) }
+        if store.hovered != over { store.hovered = over }
         let pill = hit("hit:pill") != nil
         if store.pillHovered != pill { store.pillHovered = pill }
     }
@@ -167,6 +182,12 @@ final class StripPanel: NSPanel {
         n.target = self; n.state = store.calls.off ? .off : .on
         let p = m.addItem(withTitle: "Pause Music and Video While I Talk", action: #selector(toggleMedia), keyEquivalent: "")
         p.target = self; p.state = store.mediaPlays ? .off : .on
+        let looks = NSMenu()
+        for look in Look.allCases {
+            let i = looks.addItem(withTitle: look.name, action: #selector(setLook(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = look.rawValue; i.state = store.look == look ? .on : .off
+        }
+        m.addItem(withTitle: "Look", action: nil, keyEquivalent: "").submenu = looks
         let l = m.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         l.target = self; l.state = SMAppService.mainApp.status == .enabled ? .on : .off
         m.addItem(withTitle: "Show Call Transcripts", action: #selector(openCalls), keyEquivalent: "").target = self
@@ -182,6 +203,7 @@ final class StripPanel: NSPanel {
         try? Data().write(to: Self.stayShut)
         NSApp.terminate(nil)
     }
+    @objc private func setLook(_ i: NSMenuItem) { if let s = i.representedObject as? String, let look = Look(rawValue: s) { store.look = look } }
     @objc private func openLog() { NSWorkspace.shared.open(Updater.log) }
     @objc private func toggleCalls() { store.calls.off.toggle() }
     @objc private func toggleMedia() { store.mediaPlays.toggle() }

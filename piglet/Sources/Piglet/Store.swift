@@ -25,8 +25,12 @@ final class Store: ObservableObject {
     @Published private(set) var started: String?
     @Published var meetingFirst = false
     @Published var dayOpen = false
+    @Published private var closedFor: String?
     @Published var calendarOpen = false
-    @Published private var meetingsAside: Set<String> = []
+    @Published var look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .list { didSet { if !sample { UserDefaults.standard.set(look.rawValue, forKey: "look") } } }
+    @Published var hovered: String?
+    @Published var oneAt = 0 { didSet { picked = nil; openPull = nil } }
+    @Published private var meetingsAside = Set(UserDefaults.standard.stringArray(forKey: "meetingsAside") ?? []) { didSet { if !sample { UserDefaults.standard.set(Array(meetingsAside), forKey: "meetingsAside") } } }
     @Published private(set) var pulls: [PullRequest] = []
     @Published var openPull: String?
     @Published var pullsOpen = false
@@ -213,14 +217,17 @@ final class Store: ObservableObject {
         confirm(.thread(p.request, careful: true), p.reviewed ? "See what’s left on “\(p.title)”" : "Review “\(p.title)”", Self.newThread)
     }
 
-    var nextMeeting: Meeting? {
-        guard !calendarHidden, calendar.access == .granted else { return nil }
-        let now = Date()
-        return Meeting.today(calendar.meetings, now: now, dayEnd: Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)).first
+    func meetings(_ now: Date) -> [Meeting] {
+        Meeting.today(calendar.meetings, now: now, dayEnd: Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)).filter { !meetingsAside.contains($0.id) }
     }
+    var nextMeeting: Meeting? { calendarHidden || calendar.access != .granted ? nil : meetings(Date()).first }
     func poseRead(_ id: String, upTo seq: Int) { readTo[id] = seq }
-    func showsCalendar(_ next: Meeting, now: Date) -> Bool { calendarOpen || next.isSoon(now: now) && !meetingsAside.contains(next.id) }
-    func closeCalendar(_ next: Meeting) { calendarOpen = false; dayOpen = false; meetingsAside.insert(next.id) }
+    func showsCalendar(_ next: Meeting, now: Date) -> Bool { calendarOpen || next.isSoon(now: now) && closedFor != next.id }
+    func closeCalendar(_ next: Meeting) { calendarOpen = false; dayOpen = false; closedFor = next.id }
+    func drop(_ m: Meeting) {
+        meetingsAside = meetingsAside.filter { id in calendar.meetings.contains { $0.id == id } }.union([m.id])
+        say("Off Piglet. It’s still in your calendar.") { [weak self] in self?.meetingsAside.remove(m.id) }
+    }
     func toggleCalendar(_ next: Meeting) { if showsCalendar(next, now: Date()) { closeCalendar(next) } else { calendarOpen = true } }
 
     func isOpen(_ e: Exchange, _ row: ThreadRow) -> Bool {
@@ -312,7 +319,7 @@ final class Store: ObservableObject {
         let busy = threads.values.filter(\.working).count
         if busy != working { working = busy }
         if !pointerInside, talk == nil {
-            let soon = calendar.meetings.contains { $0.canJoin(now: Date()) && !calendar.joined.contains($0.id) }
+            let soon = meetings(Date()).contains { $0.canJoin(now: Date()) && !calendar.joined.contains($0.id) }
             if soon != meetingFirst { meetingFirst = soon }
         }
     }
