@@ -367,18 +367,27 @@ private struct CardView: View {
         } else if !row.tapOptions.isEmpty, let ask = row.openAsks.first, row.tapOptions.indices.contains(where: { ask.note($0) != nil }) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(row.tapOptions.enumerated()), id: \.offset) { i, option in
-                    Choice(option: .init(label: option, detail: ask.note(i)), picked: i == ask.suggested) { store.tap(option, row) }
+                    Choice(option: .init(label: option, detail: ask.note(i)), picked: i == ask.suggested, asked: store.asked(row).contains(option), ask: { store.askAbout(option, row) }) { store.tap(option, row) }
                 }
+                askBar
             }
-        } else if !row.tapOptions.isEmpty {
+        } else if !row.tapOptions.isEmpty, let question = row.openAsks.first?.action {
+            VStack(alignment: .leading, spacing: 9) {
             Flow(spacing: 7) {
                 ForEach(Array(row.tapOptions.enumerated()), id: \.offset) { i, option in
                     Word(Self.plain(option), i == (row.openAsks.first?.suggested ?? 0) ? .main : .other) { store.tap(option, row) }
                 }
+                AskWhat(on: store.asked(row).contains(question)) { store.askAbout(question, row) }
+            }
+            askBar
             }
         } else {
             Word(row.kind == .review ? "Compare them" : row.canTalk ? "Open to reply" : "Open to answer", .main) { store.open(row.id) }
         }
+    }
+
+    @ViewBuilder private var askBar: some View {
+        if !store.asked(row).isEmpty { SendBar(words: "Ask what that means") { store.sendPicks(row) } }
     }
 
     static func plain(_ markdown: String) -> String {
@@ -391,25 +400,29 @@ private struct AskList: View {
     @ObservedObject var store: Store
     let row: ThreadRow
     var body: some View {
-        let picks = store.askPicks(row), open = row.asks.indices.filter { !row.asks[$0].ticked }
+        let picks = store.askPicks(row), asked = store.asked(row), open = row.asks.indices.filter { !row.asks[$0].ticked }
         VStack(alignment: .leading, spacing: 14) {
             ForEach(open, id: \.self) { i in
                 let ask = row.asks[i]
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(CardView.plain(ask.action)).font(Ink.font(14, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+                    let explained = ask.options.indices.contains { ask.note($0) != nil }
+                    HStack(alignment: .top, spacing: 4) {
+                        Text(CardView.plain(ask.action)).font(Ink.font(14, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+                        if !explained { AskWhat(on: asked.contains(ask.action)) { store.askAbout(ask.action, row) }.padding(.top, -3) }
+                    }
                     if !ask.links.isEmpty {
                         Flow(spacing: 7) { ForEach(Array(ask.links.enumerated()), id: \.offset) { _, link in Word("\(link.title) ↗", .link) { store.follow(link, row) }.help(link.url) } }
                     }
                     ForEach(Array(ask.options.enumerated()), id: \.offset) { n, option in
-                        Choice(option: .init(label: option, detail: ask.note(n)), picked: picks[i] == option) { store.pickAsk(option, i, row) }
+                        Choice(option: .init(label: option, detail: ask.note(n)), picked: picks[i] == option, mark: .radio, suggested: n == ask.suggested,
+                               asked: asked.contains("\(ask.action) \(option)"), ask: explained ? { store.askAbout("\(ask.action) \(option)", row) } : nil) { store.pickAsk(option, i, row) }
                     }
                 }
             }
             if !picks.isEmpty {
-                HStack(spacing: 9) {
-                    Word(picks.count < open.count ? "Send \(picks.count) of \(open.count)" : picks.count == 2 ? "Send both" : "Send all", .main) { store.sendPicks(row) }
-                    Text("or hold the mic to add something").font(Ink.font(12)).foregroundStyle(Ink.quiet)
-                }
+                let what = picks.count < open.count ? "Send \(picks.count) of \(open.count)" : picks.count == 2 ? "Send both" : "Send all"
+                SendBar(words: asked.isEmpty ? what : what + ", and ask") { store.sendPicks(row) }
+            } else if !asked.isEmpty { SendBar(words: "Ask what that means") { store.sendPicks(row) }
             } else if open.contains(where: { row.asks[$0].options.isEmpty }) {
                 Text("Hold the mic to answer").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
@@ -460,11 +473,16 @@ private struct FinishedCard: View {
             if exchanges.isEmpty {
                 Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
             } else { Answers(store: store, row: row, exchanges: exchanges) }
-            if let next = exchanges.last?.reply.next, !next.isEmpty {
+            if let reply = exchanges.last?.reply, !reply.next.isEmpty {
+                let ticked = store.ticked(row), asked = store.asked(row)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Do next").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet)
-                    ForEach(next, id: \.self) { words in
-                        Choice(option: .init(label: words, detail: nil), picked: false) { store.tap(words, row) }
+                    Text(reply.nextIsOne ? "Or pick one" : "Or carry on").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet)
+                    ForEach(Array(reply.next.enumerated()), id: \.offset) { i, words in
+                        Choice(option: .init(label: words, detail: nil), picked: ticked.contains(words), mark: reply.nextIsOne ? .radio : .tick, suggested: reply.nextIsOne && i == reply.nextSuggested,
+                               asked: asked.contains(words), ask: { store.askAbout(words, row) }) { store.tick(words, row, one: reply.nextIsOne) }
+                    }
+                    if !ticked.isEmpty || !asked.isEmpty {
+                        SendBar(words: ticked.isEmpty ? "Ask what that means" : (ticked.count == 1 ? "Send" : "Send \(ticked.count)") + (asked.isEmpty ? "" : ", and ask")) { store.sendPicks(row) }
                     }
                 }.still(while: phase)
             }
@@ -616,7 +634,7 @@ private struct CardAnswers: View {
                     VStack(alignment: .leading, spacing: 6) {
                         if questions.count > 1 { Text(CardView.plain(q.question)).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true) }
                         ForEach(Array(q.options.enumerated()), id: \.offset) { _, o in
-                            Choice(option: o, picked: store.picks[card.id]?[i]?.contains(o.label) == true) {
+                            Choice(option: o, picked: store.picks[card.id]?[i]?.contains(o.label) == true, mark: q.multi ? .tick : one ? .none : .radio) {
                                 if one { store.reply(questions, [0: [o.label]], card, row) } else { store.pick(o.label, i, of: card, multi: q.multi) }
                             }
                         }
@@ -640,18 +658,56 @@ private extension View {
 }
 
 private struct Choice: View {
-    let option: Question.Option, picked: Bool, action: () -> Void
+    enum Mark { case none, tick, radio }
+    let option: Question.Option, picked: Bool
+    var mark = Mark.none, suggested = false, asked = false, ask: (() -> Void)?
+    let action: () -> Void
+
+    var body: some View {
+        let lit = picked && mark == .none
+        HStack(alignment: .top, spacing: 0) {
+            Button(action: action) {
+                HStack(alignment: .top, spacing: 8) {
+                    if mark != .none {
+                        Image(systemName: picked ? (mark == .radio ? "largecircle.fill.circle" : "checkmark.circle.fill") : "circle")
+                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(picked ? Ink.lavender : Ink.quiet).frame(height: 17)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(CardView.plain(option.label)).font(Ink.font(13, .bold)).foregroundStyle(lit ? Ink.dark : .white)
+                        if let detail = option.detail { Text(CardView.plain(detail)).font(Ink.font(12)).foregroundStyle(lit ? Ink.dark.opacity(0.75) : Ink.quiet) }
+                        if suggested { Text("★ Recommended").font(Ink.font(11, .semibold)).foregroundStyle(Ink.lavender) }
+                    }
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 11).padding(.trailing, ask == nil ? 11 : 4).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if let ask { AskWhat(on: asked, dark: lit, action: ask).padding(.top, 3).padding(.trailing, 5) }
+        }
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(lit ? Ink.lavender : .white.opacity(0.12)))
+    }
+}
+
+private struct AskWhat: View {
+    let on: Bool
+    var dark = false
+    let action: () -> Void
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(CardView.plain(option.label)).font(Ink.font(13, .bold)).foregroundStyle(picked ? Ink.dark : .white)
-                if let detail = option.detail { Text(CardView.plain(detail)).font(Ink.font(12)).foregroundStyle(picked ? Ink.dark.opacity(0.75) : Ink.quiet) }
-            }
-            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 11).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(picked ? Ink.lavender : .white.opacity(0.12)))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            Image(systemName: on ? "questionmark.circle.fill" : "questionmark.circle").font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(dark ? Ink.dark.opacity(on ? 1 : 0.55) : on ? Ink.sky : Ink.quiet).frame(width: 24, height: 24).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("Ask what this means").accessibilityLabel("Ask what this means")
+    }
+}
+
+/// Says what goes when you press it.
+private struct SendBar: View {
+    let words: String, action: () -> Void
+    var body: some View {
+        HStack(spacing: 9) {
+            Word(words, .main, action: action)
+            Text("or hold the mic to add something").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+        }
     }
 }
 

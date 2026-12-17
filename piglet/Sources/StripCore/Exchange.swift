@@ -55,7 +55,9 @@ public struct Exchange: Identifiable, Equatable, Sendable {
         var out = missed.isEmpty ? [] : [one(0, missed.map { asked[$0] }, Reply(text: "No separate answer to this."))]
         for (n, p) in parts.enumerated() {
             let text = p.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            out.append(one(n + 1, p.asked.map { asked[$0] }, Reply(text: text.isEmpty ? "No separate answer to this." : text, next: n == parts.count - 1 ? reply.next : [])))
+            var part = Reply(text: text.isEmpty ? "No separate answer to this." : text)
+            if n == parts.count - 1 { part.next = reply.next; part.nextIsOne = reply.nextIsOne; part.nextSuggested = reply.nextSuggested }
+            out.append(one(n + 1, p.asked.map { asked[$0] }, part))
         }
         return out
     }

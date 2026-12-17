@@ -73,6 +73,9 @@ enum Pictures {
         shot("34-started-by-thread", dir) { $0.startedByThread = true }
         shot("36-row-listening", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .listening)) }
         shot("37-row-confirming", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .confirming("Write a brief note for the team. But don’t send it yet. Ask me first."))) }
+        shot("38-carry-on", dir) { s in s.picked = "s7"; let r = s.rows.first { $0.id == "s7" }!, next = s.answers["s7"]!.last!.reply.next; s.tick(next[0], r, one: false); s.tick(next[1], r, one: false); s.askAbout(next[2], r) }
+        shot("39-ask-about", dir) { s in s.picked = "s1"; s.askAbout("Cards", s.rows.first { $0.id == "s1" }!) }
+        shot("40-several-ask-about", dir) { s in s.picked = "s9"; let r = s.rows.first { $0.id == "s9" }!; s.pickAsk("Only a count", 0, r); s.askAbout(r.asks[1].action, r) }
         shot("29-earlier-read", dir) { $0.restOpen = true; $0.picked = "s6" }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }

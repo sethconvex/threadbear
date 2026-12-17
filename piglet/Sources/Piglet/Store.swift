@@ -41,7 +41,7 @@ final class Store: ObservableObject {
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue { if pointerInside { client?.hurry() } else { refresh() } } } }
 
-    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty } }
+    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty || hasMarks($0) } }
 
     let voice = Voice()
     let calendar: CalendarSource
@@ -346,9 +346,8 @@ final class Store: ObservableObject {
             if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
             var from = row
             from.asksSeq = asked?.asksSeq
-            let picks = askPicks(from)
-            let answer = picks.isEmpty ? Answer(row: from, words: words) : Answer(row: from, picks: picks, extra: words)
-            confirm(.message(answer), answer.picked.isEmpty ? words : answer.shown, row.id)
+            let answer = answer(from, words)
+            confirm(.message(answer), answer.shown, row.id)
         }
     }
 
@@ -358,8 +357,33 @@ final class Store: ObservableObject {
         picks[askKey(row), default: [:]][i] = askPicks(row)[i] == option ? [] : [option]
     }
     func sendPicks(_ row: ThreadRow) {
-        let answer = Answer(row: row, picks: askPicks(row))
+        let answer = answer(row, "")
         confirm(.message(answer), answer.shown, row.id)
+    }
+
+    @Published private var ticks: [String: [String]] = [:]
+    @Published private var asking: [String: [String]] = [:]
+    private func markKey(_ row: ThreadRow) -> String { "\(row.id) \(row.asksSeq ?? 0) \(row.kind == .finished ? answers[row.id]?.last?.seq ?? 0 : 0)" }
+    private func hasMarks(_ row: ThreadRow) -> Bool { !ticked(row).isEmpty || !asked(row).isEmpty }
+    func ticked(_ row: ThreadRow) -> [String] { ticks[markKey(row)] ?? [] }
+    func asked(_ row: ThreadRow) -> [String] { asking[markKey(row)] ?? [] }
+    func tick(_ words: String, _ row: ThreadRow, one: Bool) {
+        let now = ticked(row)
+        ticks[markKey(row)] = now.contains(words) ? now.filter { $0 != words } : one ? [words] : now + [words]
+    }
+    func askAbout(_ words: String, _ row: ThreadRow) {
+        let now = asked(row)
+        asking[markKey(row)] = now.contains(words) ? now.filter { $0 != words } : now + [words]
+    }
+
+    private func answer(_ row: ThreadRow, _ words: String) -> Answer {
+        if row.kind == .finished {
+            let order = answers[row.id]?.last?.reply.next ?? [], ticked = ticked(row), asked = asked(row)
+            return Answer(row: row, aside: FollowUp.message(ticked: order.filter(ticked.contains), explain: order.filter(asked.contains), extra: words))
+        }
+        let picks = askPicks(row), asked = asked(row)
+        if !picks.isEmpty { return Answer(row: row, picks: picks, extra: FollowUp.undecided(asked, extra: words)) }
+        return asked.isEmpty ? Answer(row: row, words: words) : Answer(row: row, aside: FollowUp.undecided(asked, extra: words))
     }
 
     func tap(_ option: String, _ row: ThreadRow) {
@@ -449,6 +473,7 @@ final class Store: ObservableObject {
                 try await client.call("threads.send", a.params)
             }
             talk?.phase = .sent(a.shown)
+            if let row = threads[a.threadId] { ticks[markKey(row)] = nil; asking[markKey(row)] = nil }
             markRead(a.threadId)
             hide(a.threadId)
             try? await Task.sleep(for: .seconds(1.6))
@@ -530,7 +555,7 @@ enum Samples {
         let three = [ask(1, "a", "How many people signed up this week?"), ask(2, "b", "Where did they come from?"), ask(3, "c", "Is the docs page slow?")]
             + said(5, "a", "**412 people** signed up, against 309 last week. The busiest day was Tuesday.")
             + said(7, "b", "Most came from the docs page (58%), then search (27%). The rest followed links from other sites.")
-            + said(9, "c", "It loads in **1.9 seconds**, and most of that is one large picture at the top. Shrinking it would save about a second.", ["Shrink the picture at the top of the docs page"])
+            + said(9, "c", "It loads in **1.9 seconds**, and most of that is one large picture at the top. Shrinking it would save about a second.", ["Shrink the picture at the top of the docs page", "Send the numbers to the team", "Add a canonical URL"])
         let words = ["should the share page show people who viewed it?", "and make the link shorter", "like six letters", "does it work on a phone?"]
         let lots = words.enumerated().map { ask($0.offset + 1, "d", $0.element) } + said(9, "d", "> should the share page show people who viewed it?\nIt can, but names make people shy about opening it. I'd show a count.\n\n> and make the link shorter\n> like six letters\nLinks are now **six letters**, and old ones still work.\n\n> does it work on a phone?\nYes. I checked it at phone width, and the Copy button stays in reach.")
         return ["s9": Exchange.waiting(in: lots, seenSeq: 0), "s5": Exchange.waiting(in: one, seenSeq: 0), "s7": Exchange.waiting(in: three, seenSeq: 9)]

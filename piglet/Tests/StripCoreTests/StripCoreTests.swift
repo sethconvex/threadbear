@@ -362,4 +362,16 @@ final class StripCoreTests: XCTestCase {
         var all: [String] { lock.withLock { said } }
         func add(_ s: String) { lock.withLock { said.append(s) } }
     }
+
+    func testFollowUpsReadAsTheAppWritesThem() throws {
+        XCTAssertEqual(FollowUp.message(ticked: ["Fix the logo"]), "Fix the logo")
+        XCTAssertEqual(FollowUp.message(ticked: ["A", "B"], explain: ["C"], extra: "and hurry"), "- A\n- B\n\nWhat do you mean by \"C\"? Please explain.\n\nand hurry")
+        XCTAssertEqual(FollowUp.message(ticked: [], explain: ["A", "B"]), "What do you mean by these? Please explain.\n- A\n- B")
+        XCTAssertEqual(FollowUp.undecided([], extra: "go"), "go")
+        XCTAssertTrue(FollowUp.undecided(["Grid"]).hasSuffix("I haven’t decided that yet. Ask me again once you’ve explained."))
+        let row = try XCTUnwrap(ThreadRow(["id": "t", "needs": "you", "waitState": "needsYou", "asksSeq": 3, "asks": [["action": "Which?", "options": ["Grid", "List"]]]]))
+        XCTAssertNil(Answer(row: row, aside: FollowUp.undecided(["Grid"])).params["answers"])
+        let reply = try XCTUnwrap(Reply(events: [["type": "assistant.text", "text": "Done."], ["type": "turn.completed", "next": ["A", "B"], "nextPick": "one", "nextSuggested": 1]]))
+        XCTAssertTrue(reply.nextIsOne); XCTAssertEqual(reply.nextSuggested, 1)
+    }
 }

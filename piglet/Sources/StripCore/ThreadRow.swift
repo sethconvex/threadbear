@@ -188,6 +188,11 @@ public struct Answer: Equatable, Sendable {
         picked = []
     }
 
+    /// Words that answer none of the card's questions.
+    public init(row: ThreadRow, aside: String) {
+        threadId = row.id; words = aside; asksSeq = row.asksSeq; ask = nil; picked = []
+    }
+
     /// `picks` are by place among all the card's questions, ticked ones too, as that is how they're numbered.
     public init(row: ThreadRow, picks: [Int: String], extra: String = "") {
         threadId = row.id; words = extra; asksSeq = row.asksSeq; ask = nil

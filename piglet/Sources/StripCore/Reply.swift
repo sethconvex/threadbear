@@ -7,6 +7,8 @@ public struct Reply: Equatable, Sendable {
     }
     public var blocks: [Block]
     public var next: [String]
+    public var nextIsOne = false
+    public var nextSuggested: Int?
     var text: String
 
     init(text: String, next: [String] = []) { self.text = text; blocks = Self.parse(text); self.next = next }
@@ -25,7 +27,9 @@ public struct Reply: Equatable, Sendable {
         guard let text = pick?["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         self.text = text
         blocks = Self.parse(text)
-        next = (done?["next"] as? [String] ?? []).filter { !$0.isEmpty }
+        next = done?["next"] as? [String] ?? []
+        nextIsOne = done?["nextPick"] as? String == "one"
+        nextSuggested = (done?["nextSuggested"] as? Int).flatMap { next.indices.contains($0) ? $0 : nil }
     }
 
     public static func rows(_ blocks: [Block]) -> Int {

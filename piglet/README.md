@@ -4,7 +4,7 @@ A thread stops and asks which layout to land. Piglet, a small strip that floats 
 
 Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applications` and opens it. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
 
-A thread that has finished with something you haven't read gets a blue row that says what came of it. Open it to see every answer since you last spoke, each under the message of yours it answers, so a later reply never buries an earlier one. When you send several messages while an agent works, Threadbear has it quote and answer each one, and Piglet pairs them up. A reply that doesn't is shown once, under all of them. A thread with several questions takes your pick for each, sent together; hold the mic to add words. Tap a follow-up the thread suggests, or hold the mic to write back.
+A thread that has finished with something you haven't read gets a blue row that says what came of it. Open it to see every answer since you last spoke, each under the message of yours it answers, so a later reply never buries an earlier one. When you send several messages while an agent works, Threadbear has it quote and answer each one, and Piglet pairs them up. A reply that doesn't is shown once, under all of them. A thread with several questions takes your pick for each, sent together; hold the mic to add words. Tick the follow-ups you want and send them together, or hold the mic to write back. The ? beside a follow-up or an answer asks the thread what it means. Asking about an answer leaves the question open.
 
 Pictures in a finished reply show in the card. Click one to open it in Preview.
 
