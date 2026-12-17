@@ -73,11 +73,11 @@ enum Pictures {
         shot("34-started-by-thread", dir) { $0.startedByThread = true }
         shot("36-row-listening", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .listening)) }
         shot("37-row-confirming", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .confirming("Write a brief note for the team. But don’t send it yet. Ask me first."))) }
-        for look in Look.allCases {
-            shot("look-\(look.rawValue)-1-rest", dir) { $0.look = look; $0.pose(talk: nil, meetings: [meetings[1]]) }
-            shot("look-\(look.rawValue)-2-hover", dir) { $0.look = look; $0.oneAt = look == .one ? 1 : 0; $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
-            shot("look-\(look.rawValue)-3-open", dir) { $0.look = look; $0.oneAt = look == .one ? 3 : 0; $0.picked = "s9"; $0.pose(talk: nil, meetings: [meetings[1]]) }
-        }
+        shot("bear-1-rest", dir) { $0.look = .bear; $0.pose(talk: nil, meetings: [meetings[1]]) }
+        shot("bear-2-popped", dir) { $0.look = .bear; $0.pop("s1"); $0.pose(talk: nil, meetings: [meetings[1]]) }
+        shot("bear-3-list", dir) { $0.look = .bear; $0.listOpen = true; $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
+        for id in ["s1", "s9", "s7", "s3"] { shot("bear-4-card-\(id)", dir) { $0.look = .bear; $0.picked = id; $0.pose(talk: nil, meetings: [meetings[1]]) } }
+        shot("bear-5-pull", dir) { $0.look = .bear; $0.openPull = Samples.pulls[0].id; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("38-carry-on", dir) { s in s.picked = "s7"; let r = s.rows.first { $0.id == "s7" }!, next = s.answers["s7"]!.last!.reply.next; s.tick(next[0], r, one: false); s.tick(next[1], r, one: false); s.askAbout(next[2], r) }
         shot("39-ask-about", dir) { s in s.picked = "s1"; s.askAbout("Cards", s.rows.first { $0.id == "s1" }!) }
         shot("40-several-ask-about", dir) { s in s.picked = "s9"; let r = s.rows.first { $0.id == "s9" }!; s.pickAsk("Only a count", 0, r); s.askAbout(r.asks[1].action, r) }

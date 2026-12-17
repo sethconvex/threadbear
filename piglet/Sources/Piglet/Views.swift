@@ -36,30 +36,24 @@ extension View {
 }
 
 enum Look: String, CaseIterable {
-    case list, one, bubbles
+    case bear, bubbles
     var name: String {
-        switch self { case .list: return "Quiet List"; case .one: return "One at a Time"; case .bubbles: return "Bubbles" }
+        switch self { case .bear: return "Just the Bear"; case .bubbles: return "Bubbles" }
     }
 }
 
 private struct LookKey: EnvironmentKey { static let defaultValue = Look.bubbles }
-private struct InListKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     var look: Look { get { self[LookKey.self] } set { self[LookKey.self] = newValue } }
-    /// Already on the list's own ground.
-    var inList: Bool { get { self[InListKey.self] } set { self[InListKey.self] = newValue } }
 }
 
 private struct Ground: ViewModifier {
     @Environment(\.look) private var look
-    @Environment(\.inList) private var inList
     let radius: CGFloat, edge: Color, width: CGFloat
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        if inList { content } else {
-            content.background(shape.fill(Ink.ground).shadow(color: .black.opacity(0.35), radius: 3, y: 1))
-                .overlay(shape.strokeBorder(look == .bubbles ? edge : .white.opacity(0.1), lineWidth: look == .bubbles ? width : 1))
-        }
+        content.background(shape.fill(Ink.ground).shadow(color: .black.opacity(0.35), radius: 3, y: 1))
+            .overlay(shape.strokeBorder(look == .bubbles ? edge : .white.opacity(0.1), lineWidth: look == .bubbles ? width : 1))
     }
 }
 
@@ -82,21 +76,22 @@ struct StripView: View {
         .environment(\.look, store.look)
     }
 
-    private var quietList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(store.shownFirst) { thread($0) }
+    @ViewBuilder private var bear: some View {
+        if let open = store.rows.first(where: { $0.id == store.openId }) { thread(open) }
+        else if let pull = store.pulls.first(where: { $0.id == store.openPull }) { PullRows(store: store, only: pull) }
+        else if store.listOpen {
+            ForEach(store.shownFirst) { SlimRow(store: store, row: $0) }
             PullRows(store: store)
             if !store.rest.isEmpty {
-                Quiet(store.restOpen ? "Hide earlier" : "\(store.rest.count) earlier") { store.restOpen.toggle() }.padding(.horizontal, 10).padding(.vertical, 2)
+                Quiet(store.restOpen ? "Hide earlier" : "\(store.rest.count) earlier") { store.restOpen.toggle() }.padding(.horizontal, 12).pill("more", radius: 13)
                 if store.restOpen {
-                    ForEach(store.rest.prefix(Store.maxRest)) { thread($0) }
-                    if store.rest.count > Store.maxRest { Quiet("\(store.rest.count - Store.maxRest) older in Threadbear") { store.open(nil) }.padding(.horizontal, 10) }
+                    ForEach(store.rest.prefix(Store.maxRest)) { SlimRow(store: store, row: $0) }
+                    if store.rest.count > Store.maxRest { Quiet("\(store.rest.count - Store.maxRest) older in Threadbear") { store.open(nil) }.padding(.horizontal, 12).pill("older", radius: 13) }
                 }
             }
+        } else {
+            ForEach(store.whileShut) { SlimRow(store: store, row: $0) }
         }
-        .environment(\.inList, true)
-        .padding(4).frame(width: 408, alignment: .leading)
-        .pill("list", radius: 18)
     }
 
     private var list: some View {
@@ -104,18 +99,16 @@ struct StripView: View {
             if let phase = store.newTalk { NewThreadCard(store: store, phase: phase) }
             CallCard(store: store, calls: store.calls)
             if store.startedByThread { StartedByThread() }
-            if !store.collapsed {
+            if store.look == .bear {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
-                switch store.look {
-                case .bubbles:
-                    ForEach(store.shownFirst) { thread($0) }
-                    PullRows(store: store)
-                case .list:
-                    if !store.shownFirst.isEmpty || !store.pulls.isEmpty || !store.rest.isEmpty { quietList }
-                case .one: OneView(store: store) { thread($0) }
-                }
+                bear
                 if !store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
-                if !store.rest.isEmpty, store.look == .bubbles {
+            } else if !store.collapsed {
+                if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
+                ForEach(store.shownFirst) { thread($0) }
+                PullRows(store: store)
+                if !store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
+                if !store.rest.isEmpty {
                     Button { store.restOpen.toggle() } label: {
                         HStack(spacing: 6) {
                             Text(store.restOpen ? "Earlier" : "\(store.rest.count) earlier").font(Ink.font(12, .semibold))
@@ -142,7 +135,7 @@ struct StripView: View {
     @ViewBuilder private func thread(_ row: ThreadRow) -> some View {
         if row.id == store.openId, row.kind == .finished { FinishedCard(store: store, row: row) }
         else if row.id == store.openId { CardView(store: store, row: row) }
-        else if store.look == .bubbles { RowView(store: store, row: row) } else { QuietRow(store: store, row: row) }
+        else { RowView(store: store, row: row) }
     }
 }
 
@@ -155,9 +148,9 @@ private struct Pill: View {
             }
             .frame(width: 24, height: 24).clipShape(Circle())
             .overlay(alignment: .topTrailing) {
-                if store.needing.count + store.pulls.count > 0 {
-                    Text("\(store.needing.count + store.pulls.count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
-                        .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(Ink.orange)).offset(x: 6, y: -4)
+                if count > 0 {
+                    Text("\(count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
+                        .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(store.needing.count + store.pulls.count > 0 ? Ink.orange : Ink.sky)).offset(x: 6, y: -4)
                 }
             }
             if let words { Text(words).font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }
@@ -189,8 +182,9 @@ private struct Pill: View {
         .pill("pill", radius: 16).shape("grip")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(store.needing.count) threads need you, \(store.finished.count) to read, \(store.working) working")
-        .accessibilityAction { store.collapsed.toggle() }
+        .accessibilityAction { store.pressPill() }
     }
+    private var count: Int { store.look == .bear ? store.waiting : store.needing.count + store.pulls.count }
     private var hasMic: Bool {
         switch store.newTalk {
         case .listening: return true
@@ -203,7 +197,7 @@ private struct Pill: View {
         switch store.connection {
         case .down(let why): return why
         case .connecting: return "Connecting…"
-        case .connected: return store.rows.isEmpty && store.working == 0 ? "All quiet" : nil
+        case .connected: return store.look == .bubbles && store.rows.isEmpty && store.working == 0 ? "All quiet" : nil
         }
     }
 }
@@ -295,61 +289,68 @@ private struct StartedByThread: View {
     }
 }
 
-/// What it says, then whose it is. The mic and ✕ keep their places and show when the pointer is on the line.
-private struct QuietLine: View {
-    let hovered: Bool, dot: Color, words: String, name: String?, mic: String?, live: Bool, crossWords: String
+/// The mic and ✕ keep their places and show when the pointer is on the row.
+private struct SlimLine<Mark: View>: View {
+    let hovered: Bool, dot: Color?, words: String, dim: Bool, mic: String?, live: Bool, crossWords: String
     let cross: () -> Void, action: () -> Void
+    @ViewBuilder let mark: Mark
     var body: some View {
-        HStack(alignment: .top, spacing: 4) {
+        HStack(spacing: 5) {
             Button(action: action) {
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
-                    Circle().fill(dot).frame(width: 7, height: 7).offset(y: -1)
-                    (Text(words).foregroundColor(.white.opacity(0.92)) + Text(name.map { "  " + $0 } ?? "").foregroundColor(.white.opacity(0.42)))
-                        .font(Ink.font(13)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }.padding(.vertical, 3).contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    mark.opacity(dim ? 0.6 : 1).overlay(alignment: .topTrailing) {
+                        if let dot { Circle().fill(dot).frame(width: 8, height: 8).overlay(Circle().strokeBorder(Ink.ground, lineWidth: 1.5).padding(-1.5)).offset(x: 1, y: -1) }
+                    }
+                    Text(words).font(Ink.font(13, .semibold)).foregroundStyle(.white.opacity(dim ? 0.65 : 1)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if let mic { Mic(id: mic, live: live).opacity(hovered || live ? 1 : 0) }
             Cross(crossWords, action: cross).opacity(hovered ? 1 : 0)
         }
-        .padding(.leading, 10).padding(.trailing, 5).padding(.vertical, 4).frame(width: 400, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(hovered ? 0.07 : 0)))
+        .padding(.leading, 5).padding(.trailing, 4).padding(.vertical, 5)
     }
 }
 
-private struct QuietRow: View {
+private struct SlimRow: View {
     @ObservedObject var store: Store
     let row: ThreadRow
     var body: some View {
-        let news = row.news ?? store.card(row)?.headline, phase = store.talk?.threadId == row.id ? store.talk?.phase : nil
-        VStack(alignment: .leading, spacing: 2) {
-            QuietLine(hovered: store.hovered == row.id, dot: row.isQuiet ? .white.opacity(0.25) : row.kind == .finished ? Ink.sky : Ink.orange,
-                      words: CardView.plain(news ?? row.title), name: news == nil ? nil : row.title, mic: store.canTalk(row) ? row.id : nil, live: phase == .listening,
-                      crossWords: row.dismissWords, cross: { store.dismiss(row) }) { store.picked = row.id }
-            if let phase { TalkLine(store: store, voice: store.voice, phase: phase).padding(.leading, 26).padding(.trailing, 10).padding(.bottom, 8).frame(width: 400, alignment: .leading) }
+        let phase = store.talk?.threadId == row.id ? store.talk?.phase : nil
+        VStack(alignment: .leading, spacing: 4) {
+            SlimLine(hovered: store.hovered == row.id, dot: row.isQuiet ? nil : row.kind == .finished ? Ink.sky : Ink.orange, words: CardView.plain(row.news ?? store.card(row)?.headline ?? row.title), dim: row.isQuiet,
+                     mic: store.canTalk(row) ? row.id : nil, live: phase == .listening, crossWords: row.dismissWords, cross: { store.dismiss(row) }, action: { store.picked = row.id }) { Badge(row: row) }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase).padding(.horizontal, 10).padding(.bottom, 9).frame(width: 384, alignment: .leading) }
         }
         .pill(row.id, radius: 16)
     }
 }
 
-private struct OneView<Row: View>: View {
+private struct CardTop: View {
     @ObservedObject var store: Store
-    @ViewBuilder let thread: (ThreadRow) -> Row
+    let row: ThreadRow
+    let canDismiss: Bool
     var body: some View {
-        let rows = store.shownFirst, all = rows.map(\.id) + store.pulls.map(\.id), at = min(store.oneAt, max(all.count - 1, 0))
-        if rows.indices.contains(at) { thread(rows[at]) } else if store.pulls.indices.contains(at - rows.count) { PullRows(store: store, only: store.pulls[at - rows.count]) }
-        if all.count > 1 {
-            HStack(spacing: 2) {
-                step("chevron.left", "The one before") { store.oneAt = (at + all.count - 1) % all.count }
-                Text("\(at + 1) of \(all.count)").font(Ink.font(11.5, .semibold)).foregroundStyle(Ink.quiet).monospacedDigit()
-                step("chevron.right", "The next one") { store.oneAt = (at + 1) % all.count }
-            }.pill("pager", radius: 11)
+        HStack(spacing: 14) {
+            BackToList(store: store)
+            Spacer(minLength: 0)
+            Quiet("Open") { store.open(row.id) }
+            Quiet("Archive") { store.archive(row) }
+            if canDismiss { Quiet(row.isQuiet ? "Remove" : row.kind == .finished ? "Mark read" : "Later") { store.dismiss(row) }.help(row.dismissWords) }
         }
+        Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
+            .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true).padding(.bottom, -4)
     }
-    private func step(_ symbol: String, _ words: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 26, height: 22).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(words).accessibilityLabel(words)
+}
+
+private struct BackToList: View {
+    @ObservedObject var store: Store
+    var body: some View {
+        Button { store.backToList() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left").font(.system(size: 9, weight: .bold))
+                Text(store.waiting > 1 ? "All \(store.waiting)" : "Close").font(Ink.font(12.5, .semibold))
+            }.foregroundStyle(Ink.quiet).frame(height: 24).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }
 
@@ -381,7 +382,7 @@ private struct PullRows: View {
     @Environment(\.look) private var look
     @ViewBuilder private func row(_ p: PullRequest) -> some View {
         if look == .bubbles { bubble(p) } else {
-            QuietLine(hovered: store.hovered == p.id, dot: Ink.orange, words: p.title, name: p.verdict, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }) { store.picked = nil; store.openPull = p.id }
+            SlimLine(hovered: store.hovered == p.id, dot: Ink.orange, words: p.title, dim: false, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }, action: { store.picked = nil; store.openPull = p.id }) { badge(p) }
                 .pill(p.id, radius: 16)
         }
     }
@@ -404,12 +405,17 @@ private struct PullRows: View {
 
     private func card(_ p: PullRequest) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 7) {
-                Button { store.openPull = nil } label: {
-                    HStack(spacing: 7) { badge(p); Text("\(p.verdict) · \(p.place)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                Spacer(minLength: 0)
-                Cross("Set aside") { store.setAside(p) }
+            if look == .bear {
+                HStack { BackToList(store: store); Spacer(minLength: 0); Quiet("Set aside") { store.setAside(p) } }
+                Text("\(p.verdict) · \(p.place)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true).padding(.bottom, -4)
+            } else {
+                HStack(spacing: 7) {
+                    Button { store.openPull = nil } label: {
+                        HStack(spacing: 7) { badge(p); Text("\(p.verdict) · \(p.place)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                    Cross("Set aside") { store.setAside(p) }
+                }
             }
             Text(p.title).font(Ink.font(15, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
             Flow(spacing: 7) {
@@ -450,18 +456,20 @@ private struct CardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 7) {
-                Button { store.picked = nil } label: {
-                    HStack(spacing: 7) {
-                        Badge(row: row)
-                        Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
-                            .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                        Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet)
-                        Spacer(minLength: 0)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Fold")
-                if canDismiss {
-                    Dismiss(row: row) { store.dismiss(row) }
+            if store.look == .bear { CardTop(store: store, row: row, canDismiss: canDismiss) } else {
+                HStack(spacing: 7) {
+                    Button { store.picked = nil } label: {
+                        HStack(spacing: 7) {
+                            Badge(row: row)
+                            Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
+                                .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                            Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet)
+                            Spacer(minLength: 0)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Fold")
+                    if canDismiss {
+                        Dismiss(row: row) { store.dismiss(row) }
+                    }
                 }
             }
             if !severalAsks {
@@ -479,12 +487,25 @@ private struct CardView: View {
             Group { if severalAsks { AskList(store: store, row: row) } else { answers } }.still(while: phase)
             let exchanges = store.fresh(row)
             if row.kind != .card, !exchanges.isEmpty {
-                Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
-                Answers(store: store, row: row, exchanges: exchanges)
+                if store.look == .bear {
+                    let shows = store.answersOpen.contains(row.id), asked = exchanges.contains { !$0.asked.isEmpty }
+                    Button { if shows { store.answersOpen.remove(row.id) } else { store.answersOpen.insert(row.id) } } label: {
+                        HStack(spacing: 5) {
+                            Text(!asked ? "What it said" : exchanges.count == 1 ? "1 answer to what you asked" : "\(exchanges.count) answers to what you asked").font(Ink.font(12.5, .semibold))
+                            Image(systemName: shows ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold))
+                        }.foregroundStyle(Ink.sky).frame(height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    if shows { Answers(store: store, row: row, exchanges: exchanges) }
+                } else {
+                    Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+                    Answers(store: store, row: row, exchanges: exchanges)
+                }
             }
             HStack(alignment: .top, spacing: 12) {
-                if severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
-                Quiet("Archive") { store.archive(row) }
+                if store.look == .bubbles {
+                    if severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
+                    Quiet("Archive") { store.archive(row) }
+                }
                 if store.canTalk(row) {
                     TypeLine(store: store, row: row).still(while: phase)
                     Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3)
@@ -616,16 +637,18 @@ private struct FinishedCard: View {
     var body: some View {
         let exchanges = store.fresh(row)
         VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 7) {
-            Button { store.picked = nil } label: {
-                HStack(spacing: 7) {
-                    Badge(row: row)
-                    Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
-                        .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).help("Fold")
-                Spacer(minLength: 0)
-                Dismiss(row: row) { store.dismiss(row) }
+            if store.look == .bear { CardTop(store: store, row: row, canDismiss: true) } else {
+                HStack(alignment: .top, spacing: 7) {
+                Button { store.picked = nil } label: {
+                    HStack(spacing: 7) {
+                        Badge(row: row)
+                        Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
+                            .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Fold")
+                    Spacer(minLength: 0)
+                    Dismiss(row: row) { store.dismiss(row) }
+                }
             }
             if exchanges.isEmpty {
                 Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
@@ -644,8 +667,10 @@ private struct FinishedCard: View {
                 }.still(while: phase)
             }
             HStack(alignment: .top, spacing: 12) {
-                Quiet("Open") { store.open(row.id) }
-                Quiet("Archive") { store.archive(row) }
+                if store.look == .bubbles {
+                    Quiet("Open") { store.open(row.id) }
+                    Quiet("Archive") { store.archive(row) }
+                }
                 TypeLine(store: store, row: row).still(while: phase)
                 Mic(id: row.id, live: phase == .listening, size: 30).opacity(micWorks ? 1 : 0.3)
             }

@@ -29,9 +29,29 @@ final class Store: ObservableObject {
     @Published var dayOpen = false
     @Published private var closedFor: String?
     @Published var calendarOpen = false
-    @Published var look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .list { didSet { if !sample { UserDefaults.standard.set(look.rawValue, forKey: "look") } } }
+    @Published var look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .bear { didSet { if !sample { UserDefaults.standard.set(look.rawValue, forKey: "look") } } }
     @Published var hovered: String?
-    @Published var oneAt = 0 { didSet { picked = nil; openPull = nil } }
+    @Published var listOpen = false { didSet { if !listOpen { restOpen = false } } }
+    @Published var answersOpen: Set<String> = []
+    @Published private var popped: [String] = []
+    var waiting: Int { needing.count + finished.count + pulls.count }
+    var whileShut: [ThreadRow] { rows.filter { popped.contains($0.id) || $0.id == talk?.threadId } }
+    func pressPill() {
+        guard look == .bear else { return collapsed.toggle() }
+        let open = listOpen || openId != nil || openPull != nil
+        picked = nil; openPull = nil; popped = []
+        listOpen = !open
+    }
+    func backToList() { picked = nil; openPull = nil; listOpen = waiting > 1 }
+    func pop(_ id: String) {
+        guard !listOpen, openId == nil, openPull == nil, !popped.contains(id) else { return }
+        popped.append(id)
+        Task {
+            try? await Task.sleep(for: .seconds(6))
+            while pointerInside { try? await Task.sleep(for: .seconds(1)) }
+            popped.removeAll { $0 == id }
+        }
+    }
     @Published private var meetingsAside = Set(UserDefaults.standard.stringArray(forKey: "meetingsAside") ?? []) { didSet { if !sample { UserDefaults.standard.set(Array(meetingsAside), forKey: "meetingsAside") } } }
     @Published private(set) var pulls: [PullRequest] = []
     @Published var openPull: String?
@@ -85,7 +105,7 @@ final class Store: ObservableObject {
         let first = needing.prefix(Self.maxRows)
         return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
     }
-    var openId: String? { shown.contains { $0.id == picked } ? picked : nil }
+    var openId: String? { (look == .bear ? rows : shown).contains { $0.id == picked } ? picked : nil }
     /// How tall the strip can be where it is. A taller one scrolls under the pill, which has to stay reachable to fold it.
     @Published var room: CGFloat?
 
@@ -144,7 +164,7 @@ final class Store: ObservableObject {
             threads[row.id] = row
             if row.kind == .card { fetch(row.id) } else { cards[row.id] = nil }
             if !row.wantsYou(), !row.hasNews { answered.remove(row.id); errors[row.id] = nil }
-            if isNew, row.kind != .finished, !answered.contains(row.id), collapsed { collapsed = false }
+            if isNew, row.kind != .finished, !answered.contains(row.id) { if look == .bear { refresh(); pop(row.id) } else if collapsed { collapsed = false } }
         case "thread.deleted":
             if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; answers[id] = nil; openAnswer[id] = nil; replyAsked[id] = nil }
         default: return
@@ -158,7 +178,7 @@ final class Store: ObservableObject {
 
     private func fetchReplies() {
         guard let client, connection == .connected else { return }
-        for row in shown where (row.kind == .finished && !row.isQuiet || row.id == openId) && row.kind != .card && replyAsked[row.id] != row.lastSeq {
+        for row in shown + rows.filter({ r in r.id == openId && !shown.contains { $0.id == r.id } }) where (row.kind == .finished && !row.isQuiet || row.id == openId) && row.kind != .card && replyAsked[row.id] != row.lastSeq {
             replyAsked[row.id] = row.lastSeq
             Task {
                 do {
@@ -317,6 +337,8 @@ final class Store: ObservableObject {
         let target = threads.values.filter { $0.id == talk?.threadId || ($0.inInbox && !answered.contains($0.id) && !isOpenThere($0) && !($0.isQuiet && $0.lastSeq <= dropped[$0.id] ?? -1)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || typing || talk != nil)
         if next != rows { rows = next }
+        if let picked, !rows.contains(where: { $0.id == picked }) { self.picked = nil }
+        if listOpen, rows.isEmpty, pulls.isEmpty { listOpen = false }
         fetchReplies()
         let busy = threads.values.filter(\.working).count
         if busy != working { working = busy }

@@ -50,7 +50,7 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
     }
@@ -109,6 +109,22 @@ final class StripPanel: NSPanel {
         return pillAtTop("tall card during a call") && alone
     }
 
+    private func tucksAway() async -> Bool {
+        func threads() -> Int { let ids = Set(store.rows.map { "hit:" + $0.id }); return shapes.keys.filter(ids.contains).count }
+        await settle()
+        let shut = threads()
+        store.pop("s1"); await settle()
+        let popped = threads()
+        store.picked = "s1"; await settle()
+        let card = threads()
+        store.backToList(); await settle()
+        let list = threads()
+        store.pressPill(); await settle()
+        let fine = shut == 0 && popped == 1 && card == 1 && list > 2 && threads() == 0
+        print("tucks away: \(fine), shut \(shut), popped \(popped), card \(card), list \(list), shut again \(threads())")
+        return fine
+    }
+
     private func pillAtTop(_ when: String) -> Bool {
         let pill = shapes["hit:pill"], fine = pill.map { $0.minY >= 0 && $0.minY < 20 } == true
         print("pill stays put, \(when): \(fine)", pill?.origin ?? "gone")
@@ -134,19 +150,20 @@ final class StripPanel: NSPanel {
                 await settle()
             }
         }
-        for look in [Look.list, .one] {
-            store.look = look; store.picked = nil
+        store.look = .bear
+        for open in [nil] + store.rows.map({ Optional($0.id) }) {
+            store.listOpen = true; store.restOpen = true; store.picked = open
             await settle()
             for (mic, at) in shapes where mic.hasPrefix("mic:") {
                 presses += 1
                 store.pose(talk: .init(threadId: String(mic.dropFirst(4)), phase: .listening))
                 await settle()
-                if shapes[mic] != at { still = false; print("moved:", mic, "look:", look.rawValue, at.origin, shapes[mic]?.origin ?? "gone") }
+                if shapes[mic] != at { still = false; print("moved:", mic, "just the bear, open:", open ?? "none", at.origin, shapes[mic]?.origin ?? "gone") }
                 store.pose(talk: nil)
                 await settle()
             }
         }
-        store.look = .bubbles
+        store.picked = nil; store.listOpen = false
         print("mics stay put: \(still), \(presses) presses")
         return still && presses > 0
     }
@@ -227,7 +244,7 @@ final class StripPanel: NSPanel {
             case .grip(_, _, true):
                 UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: frame.minX, y: frame.maxY)), forKey: "topLeft")
                 place(); look(); return
-            case .grip: store.collapsed.toggle(); return
+            case .grip: store.pressPill(); return
             case nil: break
             }
         case .rightMouseDown: menu(e); return
