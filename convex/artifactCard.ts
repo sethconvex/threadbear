@@ -32,7 +32,7 @@ function clean(s: string): string {
     .trim();
 }
 
-export function clip(s: string, max: number): string {
+function clip(s: string, max: number): string {
   const chars = Array.from(s);
   if (chars.length <= max) return s;
   const cut = chars.slice(0, max).join('');
