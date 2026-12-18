@@ -88,6 +88,31 @@ test('sync stores large HTML in file storage as private by default, updates in p
   assert.equal(await call(b.ctx, sync.hostedArtifact, { slug }), null);
 });
 
+test('a page draws its preview card each way it goes public and when a public one changes, never while private', async () => {
+  const b = await setup();
+  const manage = (source: string, change: Record<string, unknown>) => call(b.ctx, sync.manageArtifact, { key: OWNER, source, change });
+  const drawn = () =>
+    (b.scheduled.splice(0) as { fn: string; args: { slug: string } }[]).filter((j) => j.fn.endsWith('artifactCardRender.render')).map((j) => j.args.slug);
+
+  const saved = await manage(SOURCE, { action: 'sync', title: 'Plan', storageId: b.file('v1'), digest: DIGEST_A });
+  const slug = slugFromUrl(saved.url)!;
+  assert.deepEqual(drawn(), []);
+  await manage(SOURCE, { action: 'setVisibility', visibility: 'public' });
+  assert.deepEqual(drawn(), [slug]);
+  await manage(SOURCE, { action: 'sync', title: 'Plan', storageId: b.file('v2'), digest: DIGEST_B });
+  assert.deepEqual(drawn(), [slug]);
+  await manage(SOURCE, { action: 'setVisibility', visibility: 'private' });
+  assert.deepEqual(drawn(), []);
+
+  await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Sam', source: '198.51.100.1' });
+  const [request] = await call(b.ctx, sync.artifactAccessRequests, { key: OWNER });
+  await call(b.ctx, sync.resolveArtifactAccessRequest, { key: OWNER, id: request.id, action: 'makePublic' });
+  assert.deepEqual(drawn(), [slug]);
+
+  const fresh = await manage('2'.repeat(64), { action: 'publish', expected: null, title: 'New', storageId: b.file('v3'), digest: DIGEST_A });
+  assert.deepEqual(drawn(), [slugFromUrl(fresh.url)]);
+});
+
 test('sync rejects files over 10 MiB without throwing so the blob deletion commits', async () => {
   const b = await setup();
   const huge = b.file('too-big', MAX_ARTIFACT_BYTES + 1);
