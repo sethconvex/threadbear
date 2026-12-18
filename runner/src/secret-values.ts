@@ -428,7 +428,7 @@ export class KnownValues {
   // in one matches any whitespace, as a preview's line has its runs closed up.
   // A short one only as a whole word: an eight-letter password shouldn't take a
   // piece out of every longer word it happens to be in.
-  private compiled(): RegExp | null {
+  private compiled(): Matcher | null {
     if (this.pattern !== undefined) return this.pattern;
     const all = new Set(this.sticky);
     for (const s of this.sources.values()) for (const v of s.values) all.add(v);
