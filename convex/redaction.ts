@@ -390,6 +390,8 @@ const NOT_TEXT = new Set([
   // stops working.
   "cwd",
   "folders",
+  // A schedule's cron: the check's placeholder in its place never parses.
+  "cron",
   // Words a validator checks against a list. A known value that happens to be
   // one ("question" as a password) mustn't turn it into something it refuses.
   "kind",

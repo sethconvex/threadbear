@@ -588,3 +588,15 @@ test('known values: overlapping whole and cut-off values are all masked', () => 
   assert.equal(s.known.mask(`a ${rep} b ${long} c`), 'a [REDACTED] b [REDACTED] c');
   assert.equal(s.known.mask('nothing here'), 'nothing here');
 });
+
+test('a known value too long to go in one pattern is still masked, and other text still checks', () => {
+  const known = new KnownValues({ env: {}, home: tmpDir(), folders: false });
+  const long = Array.from({ length: 5000 }, (_, i) => `w${i}${rand(2)}`).join(' ');
+  const other = `opaque!${rand(10)}`;
+  known.add(long);
+  known.add(other);
+  assert.equal(known.mask(`a ${long} b`), 'a [REDACTED] b');
+  assert.equal(known.mask(`a ${long.replace(/ /g, '\n  ')} b`), 'a [REDACTED] b');
+  assert.equal(known.mask(`x ${other} y`), 'x [REDACTED] y');
+  assert.equal(known.mask('nothing secret here'), 'nothing secret here');
+});

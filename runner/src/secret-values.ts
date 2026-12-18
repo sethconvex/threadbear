@@ -195,7 +195,7 @@ export class KnownValues {
   private folders = new Map<string, number>(); // folder -> when it was last looked at
   // Looked at once, then left: an archived thread's folder, for its history.
   private onceOnly = new Set<string>();
-  private pattern?: RegExp | null;
+  private pattern?: Matcher | null;
   private starts = new Map<string, string[]>();
   private longest = 0;
   private refreshing?: Promise<void>;
@@ -447,20 +447,50 @@ export class KnownValues {
       if (list) list.push(v);
       else this.starts.set(start, [v]);
     }
-    const list = [...all]
-      .sort((a, b) => b.length - a.length)
-      .map((v) => {
-        const lit = v.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&').replace(/\s+/g, '\\s+');
-        return v.length < 16 && /^[A-Za-z0-9]/.test(v) && /[A-Za-z0-9]$/.test(v) ? `(?<![A-Za-z0-9])${lit}(?![A-Za-z0-9])` : lit;
-      });
-    this.pattern = list.length ? new RegExp(list.join('|'), 'g') : null;
+    const list: string[] = [];
+    const loose: string[][] = [];
+    for (const v of [...all].sort((a, b) => b.length - a.length)) {
+      const lit = v.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&').replace(/\s+/g, '\\s+');
+      const source = v.length < 16 && /^[A-Za-z0-9]/.test(v) && /[A-Za-z0-9]$/.test(v) ? `(?<![A-Za-z0-9])${lit}(?![A-Za-z0-9])` : lit;
+      // V8 overflows its stack building a pattern with a few thousand runs of
+      // whitespace (17 Dec 2026): such a value is looked for by hand instead.
+      if (compiles(source)) list.push(source);
+      else loose.push(v.split(/(\s+)/));
+    }
+    let regexes: RegExp[] = [];
+    if (list.length) {
+      const joined = compiles(list.join('|'));
+      regexes = joined ? [joined] : list.map((src) => compiles(src)!);
+    }
+    this.pattern = regexes.length || loose.length ? { regexes, loose } : null;
     return this.pattern;
   }
 
+  private spans(text: string, m: Matcher): [number, number][] {
+    const found: [number, number][] = [];
+    for (const re of m.regexes) for (const hit of text.matchAll(re)) found.push([hit.index, hit.index + hit[0].length]);
+    for (const parts of m.loose) found.push(...looseMatches(text, parts));
+    found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const out: [number, number][] = [];
+    for (const [s, e] of found) {
+      const last = out[out.length - 1];
+      if (last && s < last[1]) last[1] = Math.max(last[1], e);
+      else out.push([s, e]);
+    }
+    return out;
+  }
+
   mask(text: string): string {
-    const re = this.compiled();
-    if (!re) return text;
-    const replaced = text.replace(re, '[REDACTED]');
+    const m = this.compiled();
+    if (!m) return text;
+    const whole = this.spans(text, m);
+    let replaced = '';
+    let from = 0;
+    for (const [s, e] of whole) {
+      replaced += `${text.slice(from, s)}[REDACTED]`;
+      from = e;
+    }
+    replaced += text.slice(from);
     const after = this.cutOff(replaced);
     // A cut-off value is looked for in the text as it came too, not only
     // once whole values are out: a shorter value that's the start of a
@@ -469,8 +499,6 @@ export class KnownValues {
     // 2026). Both are masked, so this never masks less than before.
     const before = this.cutOff(text);
     if (!before) return after ? `${replaced.slice(0, after[0])}[REDACTED]${replaced.slice(after[1])}` : replaced;
-    // Only then the places of the whole values, to put the two together.
-    const whole = [...text.matchAll(re)].map((m) => [m.index, m.index + m[0].length] as const);
     const spans: (readonly [number, number])[] = [...whole, before];
     if (after) spans.push([toOriginal(after[0], whole, false), toOriginal(after[1], whole, true)]);
     spans.sort((a, b) => a[0] - b[0]);
@@ -505,6 +533,54 @@ export class KnownValues {
     }
     return undefined;
   }
+}
+
+type Matcher = { regexes: RegExp[]; loose: string[][] };
+
+function compiles(source: string): RegExp | undefined {
+  try {
+    const re = new RegExp(source, 'g');
+    // V8 builds the matcher on first use, and that's where it overflows.
+    re.exec('');
+    re.lastIndex = 0;
+    return re;
+  } catch {
+    return undefined;
+  }
+}
+
+// A value split on its whitespace runs (literal, run, literal, ...), where a
+// run matches any whitespace, found as the pattern would find it.
+function looseMatches(text: string, parts: string[]): [number, number][] {
+  const out: [number, number][] = [];
+  const first = parts[0]!;
+  const isSpace = (i: number) => i < text.length && /\s/.test(text[i]!);
+  const matchAt = (at: number): number | undefined => {
+    let pos = at;
+    for (let k = 0; k < parts.length; k++) {
+      if (k % 2 === 0) {
+        if (!text.startsWith(parts[k]!, pos)) return undefined;
+        pos += parts[k]!.length;
+      } else {
+        if (!isSpace(pos)) return undefined;
+        while (isSpace(pos)) pos++;
+      }
+    }
+    return pos;
+  };
+  let at = 0;
+  while (at < text.length) {
+    if (first) {
+      at = text.indexOf(first, at);
+      if (at < 0) break;
+    }
+    const end = matchAt(at);
+    if (end !== undefined && end > at) {
+      out.push([at, end]);
+      at = end;
+    } else at++;
+  }
+  return out;
 }
 
 // A place in the text with its whole values replaced by "[REDACTED]", as a

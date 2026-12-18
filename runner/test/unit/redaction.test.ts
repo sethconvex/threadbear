@@ -459,6 +459,15 @@ test("a box's secrets are redacted by name, and a credential in an identity fiel
   }
 });
 
+test("a schedule's cron is never scrubbed or held back", () => {
+  const doc = { cron: "0 9 * * 1-5", text: "check the deploy" };
+  const out = scrubDoc(doc, () => {
+    throw new Error("check failed");
+  });
+  assert.equal(out.cron, "0 9 * * 1-5");
+  assert.equal(out.text, HELD_BACK);
+});
+
 test("scrubDoc hands back the same object when nothing changed", () => {
   const doc = { title: "an ordinary title", asks: [{ action: "merge it please" }] };
   assert.equal(scrubDoc(doc), doc);
