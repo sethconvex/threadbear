@@ -20,7 +20,7 @@ The next meeting's time sits in the top pill. Click it to open or put away the c
 
 Press ✕ on a meeting you're not going to, and the next one takes its place. It stays in your calendar.
 
-At rest Piglet is only the bear, with a count of what's waiting. A thread that starts needing you pops out beside it for a few seconds. Click the bear for the list, and a row for its card, which takes the list's place. Click the bear again to put it all away. Right-click and choose Look, then Bubbles, to see every thread at once instead.
+At rest Piglet is only the bear, with a count of what's waiting. A thread that starts needing you pops out beside it for a few seconds. If it asks you to choose, its choices are buttons right on that line. Point at a row to see which thread it's from. Click the bear for the list, and a row for its card, which grows down from that same line and takes the list's place. Click the bear again to put it all away. Right-click and choose Look, then Bubbles, to see every thread at once instead.
 
 Once you leave a finished thread you opened, its answers count as read, in Threadbear too. Next time they're folded under "you've read", and only newer ones show.
 

@@ -50,7 +50,7 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.growsInPlace() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
     }
@@ -107,6 +107,26 @@ final class StripPanel: NSPanel {
         store.calls.pose(.recording(call, since: .now, both: true))
         await settle()
         return pillAtTop("tall card during a call") && alone
+    }
+
+    private func growsInPlace() async -> Bool {
+        store.look = .bear; store.backToList(); store.listOpen = false
+        store.pop("s1"); await settle()
+        let line = shapes["hit:s1"]
+        snap("popped")
+        store.picked = "s1"; await settle()
+        snap("card")
+        let card = shapes["hit:s1"], tag = shapes["tag:s1"], pill = shapes["hit:pill"]
+        let stays = line != nil && card?.origin == line?.origin
+        let clear = tag != nil && pill != nil && !tag!.intersects(pill!) && !tag!.intersects(card!)
+        print("grows in place: \(stays && clear), line stays \(stays), name clear \(clear)", line ?? .zero, card ?? .zero, tag ?? .zero)
+        store.backToList(); store.listOpen = false; await settle()
+        return stays && clear
+    }
+
+    private func snap(_ name: String) {
+        guard let dir = ProcessInfo.processInfo.environment["PIGLET_SHOT"], let v = contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep); try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/\(name).png"))
     }
 
     private func tucksAway() async -> Bool {

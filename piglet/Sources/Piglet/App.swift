@@ -75,6 +75,7 @@ enum Pictures {
         shot("37-row-confirming", dir) { $0.restOpen = true; $0.pose(talk: .init(threadId: "s5", phase: .confirming("Write a brief note for the team. But don’t send it yet. Ask me first."))) }
         shot("bear-1-rest", dir) { $0.look = .bear; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("bear-2-popped", dir) { $0.look = .bear; $0.pop("s1"); $0.pose(talk: nil, meetings: [meetings[1]]) }
+        shot("bear-2-popped-hover", dir) { $0.look = .bear; $0.pop("s1"); $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("bear-3-list", dir) { $0.look = .bear; $0.listOpen = true; $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
         for id in ["s1", "s9", "s7", "s3"] { shot("bear-4-card-\(id)", dir) { $0.look = .bear; $0.picked = id; $0.pose(talk: nil, meetings: [meetings[1]]) } }
         shot("bear-5-pull", dir) { $0.look = .bear; $0.openPull = Samples.pulls[0].id; $0.pose(talk: nil, meetings: [meetings[1]]) }
