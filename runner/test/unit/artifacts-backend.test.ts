@@ -50,7 +50,7 @@ test('sync stores large HTML in file storage as private by default, updates in p
 
   // Hosted query reports storageId and private visibility.
   const read1 = await call(b.ctx, sync.hostedArtifact, { slug });
-  assert.deepEqual(read1, { title: 'Phone sizes', storageId: f1, visibility: 'private' });
+  assert.deepEqual(read1, { title: 'Phone sizes', storageId: f1, visibility: 'private', cardVersion: '1-aaaaaaaaaaaa' });
 
   // Switch visibility to public; custom origin URL still matches by slug.
   const customUrl = `https://threadbear.example/a/${slug}`;
@@ -130,7 +130,7 @@ test('legacy inline HTML rows without visibility remain public on read and when 
   const slug = 'f0c19bda392576b4eee9c2fa5dd1000a';
   await b.ctx.db.insert('artifacts', { slug, title: 'Legacy', html: '<h1>Old</h1>', source: SOURCE });
   const read = await call(b.ctx, sync.hostedArtifact, { slug });
-  assert.deepEqual(read, { title: 'Legacy', html: '<h1>Old</h1>', visibility: 'public' });
+  assert.deepEqual(read, { title: 'Legacy', html: '<h1>Old</h1>', visibility: 'public', cardVersion: '1-0' });
 
   const upgradedBlob = b.file('upgraded', 4096);
   const upgraded = await call(b.ctx, sync.manageArtifact, {
