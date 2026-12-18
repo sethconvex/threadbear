@@ -1210,9 +1210,22 @@ test("tb runner's check: can't tell is refused, a thread needs its own runner to
     // couldn't finish) is no answer, even from a terminal by its parents: an
     // orphaned tb has none (Gemini's review).
     const busy = Object.assign(new Error('Unexpected server response: 503'), { code: undefined });
-    assert.match((await ownerOnly(cfg, {}, { ...terminal, connect: async () => { throw busy; } })) ?? '', /didn't answer/);
+    const quick = { ...terminal, retryMs: 3000, sleep: async () => {} };
+    assert.match((await ownerOnly(cfg, {}, { ...quick, connect: async () => { throw busy; } })) ?? '', /didn't answer/);
     const dropped = { call: async () => { throw new Error("connection closed (4503): the runner couldn't tell which process this is; try again"); }, close: () => {} } as unknown as RunnerClient;
-    assert.match((await ownerOnly(cfg, {}, { ...terminal, connect: async () => dropped })) ?? '', /didn't answer/);
+    assert.match((await ownerOnly(cfg, {}, { ...quick, connect: async () => dropped })) ?? '', /didn't answer/);
+    // A loaded Mac: the lookup times out once or twice, then the runner answers.
+    const answers = { call: async () => ({}), close: () => {} } as unknown as RunnerClient;
+    let tries = 0;
+    assert.equal(await ownerOnly(cfg, {}, { ...quick, connect: async () => (++tries < 3 ? dropped : answers) }), undefined);
+    assert.equal(tries, 3);
+    tries = 0;
+    assert.equal(await ownerOnly(cfg, {}, { ...quick, connect: async () => { if (++tries < 2) throw busy; return answers; } }), undefined);
+    // A refusal that isn't a hiccup isn't asked twice.
+    tries = 0;
+    const refused = { call: async () => { tries++; throw new Error('connection closed (4403): caller does not match its process'); }, close: () => {} } as unknown as RunnerClient;
+    assert.match((await ownerOnly(cfg, {}, { ...quick, connect: async () => refused })) ?? '', /didn't answer/);
+    assert.equal(tries, 1);
     // An older runner with no auth.whoami: fine from a terminal only.
     const old = { call: async () => { throw Object.assign(new Error('Method not found'), { code: -32601 }); }, close: () => {} } as unknown as RunnerClient;
     assert.equal(await ownerOnly(cfg, {}, { ...terminal, connect: async () => old }), undefined);

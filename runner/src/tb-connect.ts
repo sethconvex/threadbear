@@ -437,7 +437,7 @@ function ownSecrets(home: string): boolean {
 
 const sameKey = (a: string, b: string) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-export type OwnerOnlyDeps = CallerDeps & { connect?: (url: string, token: string) => Promise<RunnerClient> };
+export type OwnerOnlyDeps = CallerDeps & { connect?: (url: string, token: string) => Promise<RunnerClient>; retryMs?: number; sleep?: (ms: number) => Promise<void> };
 
 // The data dir a runner keeps by default for this user: from the account's
 // own home (the password database), not $HOME, which the caller sets.
@@ -498,22 +498,35 @@ export async function ownerOnly(cfg: Config, env: NodeJS.ProcessEnv = process.en
     }
   }
   const url = `ws://127.0.0.1:${readRunnerJson(cfg.home).port || DEFAULT_PORT}/rpc`;
-  let client: RunnerClient;
-  try {
-    client = await (deps.connect ?? ((u, t) => RunnerClient.connect(u, t)))(url, token);
-  } catch (e) {
-    return terminal && (e as NodeJS.ErrnoException)?.code === 'ECONNREFUSED' ? undefined : cant;
-  }
-  try {
-    const whoami = await client.call<{ threadId?: string; limited?: boolean; mode?: string }>('auth.whoami');
-    if (whoami.limited) return `This thread is on ${whoami.mode}, and this command uses the runner's own keys. Ask the user to run it from a terminal.`;
-    // The runner must see the thread this tb is under, on Full access.
-    if (keys.length && !whoami.threadId) return cant;
-    return undefined;
-  } catch (e) {
-    // An older runner has no auth.whoami: fine from a terminal, not otherwise.
-    return terminal && (e as { code?: unknown })?.code === ErrorCode.methodNotFound ? undefined : cant;
-  } finally {
-    client.close();
+  const connect = deps.connect ?? ((u, t) => RunnerClient.connect(u, t));
+  const sleep = deps.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+  // On a loaded Mac the runner's process lookup times out (4503) or its
+  // proof comes late, and asking again soon gets an answer.
+  const until = Date.now() + (deps.retryMs ?? CONNECT_RETRY_MS);
+  for (let attempt = 1; ; attempt++) {
+    let transient = false;
+    let client: RunnerClient | undefined;
+    try {
+      client = await connect(url, token);
+      const whoami = await client.call<{ threadId?: string; limited?: boolean; mode?: string }>('auth.whoami');
+      if (whoami.limited) return `This thread is on ${whoami.mode}, and this command uses the runner's own keys. Ask the user to run it from a terminal.`;
+      // The runner must see the thread this tb is under, on Full access.
+      if (keys.length && !whoami.threadId) return cant;
+      return undefined;
+    } catch (e) {
+      if (!client) {
+        if (terminal && (e as NodeJS.ErrnoException)?.code === 'ECONNREFUSED') return undefined;
+        transient = isTransientConnectError(e, () => false);
+      } else {
+        // An older runner has no auth.whoami: fine from a terminal, not otherwise.
+        if (terminal && (e as { code?: unknown })?.code === ErrorCode.methodNotFound) return undefined;
+        transient = isTransientCloseMessage(e) || (e instanceof RunnerNotProvedError && e.timedOut);
+      }
+    } finally {
+      client?.close();
+    }
+    const delay = Math.min(CONNECT_RETRY_MAX_DELAY_MS, CONNECT_RETRY_DELAY_MS * 2 ** Math.min(attempt - 1, 4));
+    if (!transient || Date.now() + delay >= until) return cant;
+    await sleep(delay);
   }
 }
