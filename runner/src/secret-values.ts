@@ -195,7 +195,7 @@ export class KnownValues {
   private folders = new Map<string, number>(); // folder -> when it was last looked at
   // Looked at once, then left: an archived thread's folder, for its history.
   private onceOnly = new Set<string>();
-  private pattern?: Matcher | null;
+  private needles?: Needles;
   private starts = new Map<string, string[]>();
   private longest = 0;
   private refreshing?: Promise<void>;
@@ -234,7 +234,7 @@ export class KnownValues {
     if (v.length < MIN_ASKED_VALUE) return;
     this.sticky.add(v);
     for (const line of linesOf(v)) this.sticky.add(line);
-    this.pattern = undefined;
+    this.needles = undefined;
   }
 
   // Something in this folder may have changed: a thread just wrote or read a
@@ -336,7 +336,7 @@ export class KnownValues {
     for (const [file, source] of this.sources) {
       if (lookedIn.has(source.owner) && !this.seen.has(file)) {
         this.sources.delete(file);
-        this.pattern = undefined;
+        this.needles = undefined;
       }
     }
   }
@@ -415,7 +415,7 @@ export class KnownValues {
       const found = values(await fsp.readFile(file, 'utf8'));
       if (sticky) for (const v of found) this.sticky.add(v);
       this.sources.set(file, { stamp, values: found, owner: this.owner });
-      this.pattern = undefined;
+      this.needles = undefined;
     } catch (e) {
       // Gone, or not ours to read. The code alone: nothing else to go on is
       // worth a chance of a value turning up in a log.
@@ -423,13 +423,15 @@ export class KnownValues {
     }
   }
 
-  // Longest first, so a whole value goes before a line of it. With how it reads
-  // inside JSON text too, where a quote or a newline in it is escaped. Whitespace
-  // in one matches any whitespace, as a preview's line has its runs closed up.
-  // A short one only as a whole word: an eight-letter password shouldn't take a
-  // piece out of every longer word it happens to be in.
-  private compiled(): Matcher | null {
-    if (this.pattern !== undefined) return this.pattern;
+  // With how each value reads inside JSON text too, where a quote or a newline
+  // in it is escaped. Whitespace in one matches any whitespace, as a preview's
+  // line has its runs closed up. A short one only as a whole word: an
+  // eight-letter password shouldn't take a piece out of every longer word it
+  // happens to be in.
+  // Never a RegExp built from values: V8 compiles one again whenever it likes,
+  // and throws if the value is long and little stack is left (17 Dec 2026).
+  private compiled(): Needles {
+    if (this.needles) return this.needles;
     const all = new Set(this.sticky);
     for (const s of this.sources.values()) for (const v of s.values) all.add(v);
     for (const v of [...all]) {
@@ -447,29 +449,27 @@ export class KnownValues {
       if (list) list.push(v);
       else this.starts.set(start, [v]);
     }
-    const list: string[] = [];
-    const loose: string[][] = [];
-    for (const v of [...all].sort((a, b) => b.length - a.length)) {
-      const lit = v.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&').replace(/\s+/g, '\\s+');
-      const source = v.length < 16 && /^[A-Za-z0-9]/.test(v) && /[A-Za-z0-9]$/.test(v) ? `(?<![A-Za-z0-9])${lit}(?![A-Za-z0-9])` : lit;
-      // V8 overflows its stack building a pattern with a few thousand runs of
-      // whitespace (17 Dec 2026): such a value is looked for by hand instead.
-      if (compiles(source)) list.push(source);
-      else loose.push(v.split(/(\s+)/));
+    const needles: Needles = new Map();
+    for (const v of all) {
+      const needle = v.replace(/\s+/g, ' ');
+      const wholeWord = v.length < 16 && isWordChar(v, 0) && isWordChar(v, v.length - 1);
+      needles.set(needle, wholeWord && needles.get(needle) !== false);
     }
-    let regexes: RegExp[] = [];
-    if (list.length) {
-      const joined = compiles(list.join('|'));
-      regexes = joined ? [joined] : list.map((src) => compiles(src)!);
-    }
-    this.pattern = regexes.length || loose.length ? { regexes, loose } : null;
-    return this.pattern;
+    this.needles = needles;
+    return needles;
   }
 
-  private spans(text: string, m: Matcher): [number, number][] {
+  private spans(text: string, needles: Needles): [number, number][] {
+    const { closed, at } = closeUp(text);
     const found: [number, number][] = [];
-    for (const re of m.regexes) for (const hit of text.matchAll(re)) found.push([hit.index, hit.index + hit[0].length]);
-    for (const parts of m.loose) found.push(...looseMatches(text, parts));
+    for (const [needle, wholeWord] of needles) {
+      for (let i = closed.indexOf(needle); i >= 0; ) {
+        const end = i + needle.length;
+        const hit = !wholeWord || !(isWordChar(closed, i - 1) || isWordChar(closed, end));
+        if (hit) found.push(at ? [at[i]!, at[end]!] : [i, end]);
+        i = closed.indexOf(needle, hit ? end : i + 1);
+      }
+    }
     found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
     const out: [number, number][] = [];
     for (const [s, e] of found) {
@@ -481,9 +481,9 @@ export class KnownValues {
   }
 
   mask(text: string): string {
-    const m = this.compiled();
-    if (!m) return text;
-    const whole = this.spans(text, m);
+    const needles = this.compiled();
+    if (!needles.size) return text;
+    const whole = this.spans(text, needles);
     let replaced = '';
     let from = 0;
     for (const [s, e] of whole) {
@@ -535,52 +535,34 @@ export class KnownValues {
   }
 }
 
-type Matcher = { regexes: RegExp[]; loose: string[][] };
+// A value with its whitespace closed up, and whether it only goes as a whole word.
+type Needles = Map<string, boolean>;
 
-function compiles(source: string): RegExp | undefined {
-  try {
-    const re = new RegExp(source, 'g');
-    // V8 builds the matcher on first use, and that's where it overflows.
-    re.exec('');
-    re.lastIndex = 0;
-    return re;
-  } catch {
-    return undefined;
-  }
+function isWordChar(s: string, i: number): boolean {
+  const c = s.charCodeAt(i);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 }
 
-// A value split on its whitespace runs (literal, run, literal, ...), where a
-// run matches any whitespace, found as the pattern would find it.
-function looseMatches(text: string, parts: string[]): [number, number][] {
-  const out: [number, number][] = [];
-  const first = parts[0]!;
-  const isSpace = (i: number) => i < text.length && /\s/.test(text[i]!);
-  const matchAt = (at: number): number | undefined => {
-    let pos = at;
-    for (let k = 0; k < parts.length; k++) {
-      if (k % 2 === 0) {
-        if (!text.startsWith(parts[k]!, pos)) return undefined;
-        pos += parts[k]!.length;
-      } else {
-        if (!isSpace(pos)) return undefined;
-        while (isSpace(pos)) pos++;
-      }
-    }
-    return pos;
+// The text with each run of whitespace as one space, and where each of its
+// characters (and its end) was. No `at` when nothing moved.
+function closeUp(text: string): { closed: string; at?: Uint32Array } {
+  if (!/\s\s|[^\S ]/.test(text)) return { closed: text };
+  const at = new Uint32Array(text.length + 1);
+  let closed = '';
+  let from = 0;
+  const copy = (to: number) => {
+    for (let i = from; i < to; i++) at[closed.length + i - from] = i;
+    closed += text.slice(from, to);
   };
-  let at = 0;
-  while (at < text.length) {
-    if (first) {
-      at = text.indexOf(first, at);
-      if (at < 0) break;
-    }
-    const end = matchAt(at);
-    if (end !== undefined && end > at) {
-      out.push([at, end]);
-      at = end;
-    } else at++;
+  for (const run of text.matchAll(/\s+/g)) {
+    copy(run.index);
+    at[closed.length] = run.index;
+    closed += ' ';
+    from = run.index + run[0].length;
   }
-  return out;
+  copy(text.length);
+  at[closed.length] = text.length;
+  return { closed, at };
 }
 
 // A place in the text with its whole values replaced by "[REDACTED]", as a

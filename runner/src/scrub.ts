@@ -25,6 +25,7 @@ export class Scrubber {
   private failed = 0;
   private lastFailure?: string;
   private lastLogged?: string;
+  private stage = '';
 
   // `folders: false` leaves thread folders alone: the shape rules and whatever
   // else it's told, for a sync with no scrubber of its own, which is a test's.
@@ -44,7 +45,10 @@ export class Scrubber {
   // One string. May throw: `doc` catches it, and so must any other caller
   // that means to carry on.
   text = (text: string): string => {
-    const out = redactSecrets(this.known.mask(text)).text;
+    this.stage = 'known values';
+    const masked = this.known.mask(text);
+    this.stage = 'rules';
+    const out = redactSecrets(masked).text;
     if (out !== text) this.changed++;
     return out;
   };
@@ -69,8 +73,10 @@ export class Scrubber {
 
   private noteFailure(e: unknown): void {
     this.failed++;
-    // Its name only: an error's message can quote what it was looking at.
-    this.lastFailure = (e as Error)?.name ?? 'Error';
+    // Fixed words only: an error's message can quote what it was looking at.
+    const message = String((e as Error)?.message ?? '');
+    const why = /stack/i.test(message.slice(-40)) ? 'stack overflow' : /too large$/i.test(message) ? 'too large' : 'other';
+    this.lastFailure = `${(e as Error)?.name ?? 'Error'}: ${why}, in the ${this.stage}`;
     if (this.lastFailure !== this.lastLogged) {
       this.lastLogged = this.lastFailure;
       this.log?.warn('secret check failed: held that text back from Convex', { error: this.lastFailure });

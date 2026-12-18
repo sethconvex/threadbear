@@ -207,6 +207,12 @@ test('text whose check throws is held back and counted, with no words in the sta
   assert.equal(s.doc({ title: 'a title that gets checked' }).title, HELD_BACK);
   assert.equal(s.safeText('a title that gets checked'), HELD_BACK);
   assert.equal(s.status().failed, 2);
+  assert.equal(s.status().lastFailure, 'Error: other, in the known values');
+  s.known.mask = () => {
+    throw new SyntaxError('Invalid regular expression: /private/g: Stack overflow');
+  };
+  s.doc({ title: 'a title that gets checked' });
+  assert.equal(s.status().lastFailure, 'SyntaxError: stack overflow, in the known values');
   assert.ok(!JSON.stringify(s.status()).includes('private'));
 });
 
@@ -599,4 +605,27 @@ test('a known value too long to go in one pattern is still masked, and other tex
   assert.equal(known.mask(`a ${long.replace(/ /g, '\n  ')} b`), 'a [REDACTED] b');
   assert.equal(known.mask(`x ${other} y`), 'x [REDACTED] y');
   assert.equal(known.mask('nothing secret here'), 'nothing secret here');
+});
+
+test('known values are masked however little stack is left', () => {
+  const known = new KnownValues({ env: {}, home: tmpDir(), folders: false });
+  const long = Array.from({ length: 4000 }, (_, i) => `q${i}${rand(2)}`).join(' ');
+  known.add(long);
+  for (let v = 0; v < 120; v++) known.add(Array.from({ length: 1000 }, (_, i) => `v${v}x${i}`).join(' '));
+  assert.equal(known.mask('a first look'), 'a first look');
+  const deep = <T>(d: number, f: () => T): T => (d ? deep(d - 1, f) : f());
+  for (const depth of [0, 2000, 5000]) {
+    for (const mark of ['plain', 'a \u2192 \u4f60']) {
+      assert.equal(deep(depth, () => known.mask(`${mark} ${long.replace(/ /g, '\n\t')}  end`)), `${mark} [REDACTED]  end`);
+      assert.equal(deep(depth, () => known.mask(`${mark}  nothing\nsecret`)), `${mark}  nothing\nsecret`);
+    }
+  }
+});
+
+test('a known value keeps its place among closed-up whitespace', () => {
+  const known = new KnownValues({ env: {}, home: tmpDir(), folders: false });
+  known.add('correct horse battery');
+  known.add('question');
+  assert.equal(known.mask('\n\n x  correct\u00a0 horse\r\nbattery \t y\n'), '\n\n x  [REDACTED] \t y\n');
+  assert.equal(known.mask('a\n\nquestions  question\n'), 'a\n\nquestions  [REDACTED]\n');
 });
