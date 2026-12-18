@@ -363,6 +363,12 @@ export const appSchema = defineSchema({
     .index('by_slug', ['slug'])
     .index('by_source', ['source'])
     .index('by_storageId', ['storageId']),
+  // A public page's link-preview image, kept until the page changes (key).
+  artifactCards: defineTable({
+    slug: v.string(),
+    key: v.string(),
+    png: v.bytes(),
+  }).index('by_slug', ['slug']),
   // Visitor requests to view a private hosted HTML page (API 129), managed by
   // artifactAccessRequestMachine.ts.
   artifactAccessRequests: defineTable({

@@ -140,6 +140,16 @@ owner runner, deployment admins, and signed-in owner phones/browsers answering
 an access request can change visibility; only the owner runner and deployment
 admins can upload or remove artifacts.
 
+A link to a public page unfurls with the page's own title and description:
+its `og:title` or `<title>` (then its first `<h1>`), and its meta description
+or first paragraph of 40 characters or more, read from its first 128 KB
+(`convex/artifactCard.ts`). The title also replaces the file name ("index")
+in the browser tab. The preview image is `GET /a/<slug>/card.png`, a
+1200×630 card in Allo and Caveat with the bear, drawn by resvg in a Node
+action (`convex/artifactCardRender.ts`) on first request and kept in
+`artifactCards` until the page's digest changes. A private page has no card
+and no preview tags.
+
 A page can declare tables of its own (API 121; the guide's "Pages with
 data"), parsed from its `<script id="threadbear-tables">` block by the runner
 (`runner/src/artifact-tables.ts`, shared with Convex) and kept in the

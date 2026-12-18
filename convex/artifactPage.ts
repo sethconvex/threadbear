@@ -1,4 +1,5 @@
 import { escapeHtml } from './shareCard.ts';
+import { CARD_HEIGHT, CARD_SUFFIX, CARD_WIDTH } from './artifactCard.ts';
 import type { ArtifactTableSpec } from '../runner/src/artifact-tables.ts';
 
 export const ARTIFACT_PATH = '/a/';
@@ -21,6 +22,37 @@ export function artifactDataSlug(path: string): string | null {
   if (!path.startsWith(ARTIFACT_PATH) || !path.endsWith(ARTIFACT_DATA_SUFFIX)) return null;
   const slug = path.slice(ARTIFACT_PATH.length, -ARTIFACT_DATA_SUFFIX.length);
   return ARTIFACT_SLUG.test(slug) ? slug : null;
+}
+
+export function artifactCardSlug(path: string): string | null {
+  if (!path.startsWith(ARTIFACT_PATH) || !path.endsWith(CARD_SUFFIX)) return null;
+  const slug = path.slice(ARTIFACT_PATH.length, -CARD_SUFFIX.length);
+  return ARTIFACT_SLUG.test(slug) ? slug : null;
+}
+
+export type ArtifactShareCard = { title: string; description?: string; image: string; url: string };
+
+function shareCardTags(card: ArtifactShareCard): string {
+  const e = escapeHtml;
+  return [
+    `<meta property="og:type" content="article">`,
+    `<meta property="og:site_name" content="Threadbear">`,
+    `<meta property="og:title" content="${e(card.title)}">`,
+    `<meta property="og:url" content="${e(card.url)}">`,
+    `<meta property="og:image" content="${e(card.image)}">`,
+    `<meta property="og:image:width" content="${CARD_WIDTH}">`,
+    `<meta property="og:image:height" content="${CARD_HEIGHT}">`,
+    `<meta name="twitter:card" content="summary_large_image">`,
+    `<meta name="twitter:title" content="${e(card.title)}">`,
+    `<meta name="twitter:image" content="${e(card.image)}">`,
+    ...(card.description
+      ? [
+          `<meta name="description" content="${e(card.description)}">`,
+          `<meta property="og:description" content="${e(card.description)}">`,
+          `<meta name="twitter:description" content="${e(card.description)}">`,
+        ]
+      : []),
+  ].join('');
 }
 
 export function artifactAccessRequestSlug(path: string): string | null {
@@ -298,6 +330,7 @@ export function artifactPage(
   extraHeaders?: Record<string, string>,
   title = 'Threadbear page',
   dataConfig?: ArtifactDataConfig,
+  card?: ArtifactShareCard,
 ): Response {
   const content = body && typeof body === 'object' && !(body instanceof Blob) ? body.html : body;
   if (content === null) {
@@ -321,7 +354,7 @@ export function artifactPage(
   // Plain pages get the whole viewport; the strip only earns its space when it carries data access controls.
   const header = activeData ? `<header><span>${safeTitle}</span>${headerRight}</header>` : '';
 
-  const head = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${safeTitle}</title><style>
+  const head = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${safeTitle}</title>${card ? shareCardTags(card) : ''}<style>
   :root {color-scheme:light dark;font:14px system-ui} body{margin:0;display:flex;flex-direction:column;height:100dvh} header{padding:8px 12px;border-bottom:1px solid #8885;display:flex;gap:12px;align-items:center;justify-content:space-between} .badge{font-size:12px;opacity:.75;padding:2px 8px;border:1px solid #8885;border-radius:999px} .owner-link{font-size:12px;color:inherit;opacity:.75;text-decoration:none;padding:2px 8px;border:1px solid #8885;border-radius:999px} .owner-link:hover{opacity:1} #link[hidden]{display:none} #destination{overflow-wrap:anywhere} iframe{border:0;flex:1;width:100%;min-height:0} button,a{font:inherit} #link{padding:10px;background:Canvas;border-bottom:1px solid #8885}
   </style></head><body>${header}<div id="link" hidden><span id="destination"></span> <a id="open" target="_blank" rel="noopener noreferrer">Open link</a> <button id="dismiss">Dismiss</button></div><iframe title="Page content" sandbox="allow-scripts allow-forms allow-downloads"></iframe><script>const parts=[];</script>`;
 

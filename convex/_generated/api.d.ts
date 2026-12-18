@@ -10,6 +10,8 @@
 
 import type * as artifactAccessRequestMachine from "../artifactAccessRequestMachine.js";
 import type * as artifactAccessRequestStates from "../artifactAccessRequestStates.js";
+import type * as artifactCard from "../artifactCard.js";
+import type * as artifactCardRender from "../artifactCardRender.js";
 import type * as artifactPage from "../artifactPage.js";
 import type * as artifacts from "../artifacts.js";
 import type * as boxHooks from "../boxHooks.js";
@@ -84,6 +86,8 @@ import type {
 declare const fullApi: ApiFromModules<{
   artifactAccessRequestMachine: typeof artifactAccessRequestMachine;
   artifactAccessRequestStates: typeof artifactAccessRequestStates;
+  artifactCard: typeof artifactCard;
+  artifactCardRender: typeof artifactCardRender;
   artifactPage: typeof artifactPage;
   artifacts: typeof artifacts;
   boxHooks: typeof boxHooks;

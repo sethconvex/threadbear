@@ -103,6 +103,7 @@ export const hostedArtifact = internalQuery({
       storageId: v.optional(v.id('_storage')),
       visibility: artifactVisibility,
       hasTables: v.optional(v.boolean()),
+      cardVersion: v.string(),
     }),
   ),
   handler: (ctx, { slug }) => readPublishedArtifact(ctx, slug),

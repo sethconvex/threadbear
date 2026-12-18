@@ -1,7 +1,8 @@
 import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
-import { env, internalMutation, type MutationCtx, type QueryCtx } from './_generated/server';
+import { env, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
+import { CARD_VERSION } from './artifactCard';
 import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, sanitizeRequesterName, slugFromUrl } from './artifactPage';
 import {
   UNREAD_DECLARATION,
@@ -432,6 +433,7 @@ export async function manageArtifact(
     const oldSlug = current.slug;
     const hadTables = Boolean(current.hasTables);
     await ctx.db.delete('artifacts', current._id);
+    await dropCard(ctx, oldSlug);
     if (oldStorageId) await deps.freeStorage(oldStorageId);
     if (hadTables) {
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug: oldSlug });
@@ -998,6 +1000,7 @@ export const unpublish = internalMutation({
     const oldStorageId = current.storageId;
     const hadTables = Boolean(current.hasTables);
     await ctx.db.delete('artifacts', current._id);
+    await dropCard(ctx, slug);
     if (oldStorageId) await deleteUnusedArtifactBlob(ctx, oldStorageId);
     if (hadTables) {
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug });
@@ -1023,6 +1026,7 @@ export async function readPublished(ctx: QueryCtx, slug: string) {
     ...(current.storageId !== undefined ? { storageId: current.storageId } : {}),
     visibility: current.visibility ?? 'public',
     ...(current.hasTables ? { hasTables: true } : {}),
+    cardVersion: `${CARD_VERSION}-${(current.digest ?? String(current.updatedAt ?? 0)).slice(0, 12)}`,
   };
 }
 
@@ -1326,3 +1330,53 @@ export async function resolveArtifactAccessRequest(
   await settlePendingAccessRequests(ctx, row.slug, 'APPROVE');
   return { ok: true, slug: row.slug, visibility: 'public', changed: true };
 }
+
+async function dropCard(ctx: MutationCtx, slug: string) {
+  const card = await ctx.db.query('artifactCards').withIndex('by_slug', (q) => q.eq('slug', slug)).unique();
+  if (card) await ctx.db.delete('artifactCards', card._id);
+}
+
+function cardKey(row: { digest?: string; updatedAt?: number; title: string }) {
+  return `${CARD_VERSION}:${row.digest ?? row.updatedAt ?? row.title}`;
+}
+
+// Only a public page has a card: a private one's title stays private.
+export const cardFor = internalQuery({
+  args: { slug: v.string() },
+  returns: v.union(
+    v.null(),
+    v.object({
+      key: v.string(),
+      title: v.string(),
+      html: v.optional(v.string()),
+      storageId: v.optional(v.id('_storage')),
+      png: v.optional(v.bytes()),
+    }),
+  ),
+  handler: async (ctx, { slug }) => {
+    const row = await bySlug(ctx, slug);
+    if (!row || visibilityOf(row) !== 'public') return null;
+    const key = cardKey(row);
+    const card = await ctx.db.query('artifactCards').withIndex('by_slug', (q) => q.eq('slug', slug)).unique();
+    return {
+      key,
+      title: row.title,
+      ...(row.html !== undefined ? { html: row.html } : {}),
+      ...(row.storageId ? { storageId: row.storageId } : {}),
+      ...(card?.key === key ? { png: card.png } : {}),
+    };
+  },
+});
+
+export const saveCard = internalMutation({
+  args: { slug: v.string(), key: v.string(), png: v.bytes() },
+  returns: v.null(),
+  handler: async (ctx, { slug, key, png }) => {
+    const row = await bySlug(ctx, slug);
+    if (!row || visibilityOf(row) !== 'public' || cardKey(row) !== key) return null;
+    const card = await ctx.db.query('artifactCards').withIndex('by_slug', (q) => q.eq('slug', slug)).unique();
+    if (card) await ctx.db.patch('artifactCards', card._id, { key, png });
+    else await ctx.db.insert('artifactCards', { slug, key, png });
+    return null;
+  },
+});

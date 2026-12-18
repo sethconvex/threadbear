@@ -24,6 +24,7 @@ import {
   ARTIFACT_SLUG,
   artifactAccessRequestSlug,
   artifactAccessStatusSlug,
+  artifactCardSlug,
   artifactDataSlug,
   artifactPage,
   artifactSlug,
@@ -33,6 +34,7 @@ import {
   privateArtifactGate,
   readArtifactTicket,
 } from './artifactPage';
+import { CARD_SCAN_BYTES, CARD_SUFFIX, displayTitle, pageCardText } from './artifactCard';
 import { mcp } from './mcp';
 
 const http = httpRouter();
@@ -90,6 +92,23 @@ http.route({
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
       });
     }
+    const cardSlug = artifactCardSlug(url.pathname);
+    if (cardSlug) {
+      let png: ArrayBuffer | null = null;
+      try {
+        png = await ctx.runAction(internal.artifactCardRender.render, { slug: cardSlug });
+      } catch {}
+      if (!png) return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' } });
+      return new Response(png, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/png',
+          // Short: the page can turn private, and the card should stop with it.
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     const slug = artifactSlug(url.pathname);
     if (!slug) return artifactPage(null);
     const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
@@ -117,16 +136,29 @@ http.route({
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
-    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title);
-    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
+    const text = pageCardText(
+      typeof body === 'string' ? body.slice(0, CARD_SCAN_BYTES) : ((await body?.slice(0, CARD_SCAN_BYTES).text()) ?? ''),
+    );
+    const title = displayTitle(artifact.title, text);
+    const card =
+      artifact.visibility === 'public'
+        ? {
+            title,
+            ...(text.description ? { description: text.description } : {}),
+            image: `${origin}${ARTIFACT_PATH}${slug}${CARD_SUFFIX}?v=${artifact.cardVersion}`,
+            url: `${origin}${ARTIFACT_PATH}${slug}`,
+          }
+        : undefined;
+    if (!artifact.hasTables) return artifactPage(body, clearHeader, title, undefined, card);
+    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const owner = dataToken !== undefined;
-    return artifactPage(body, clearHeader, artifact.title, {
+    return artifactPage(body, clearHeader, title, {
       endpoint: `${origin}${ARTIFACT_PATH}${slug}/data`,
       mode: owner ? 'owner' : 'public',
       tables: owner ? tables : tables.filter((t) => t.access !== 'owner'),
       ...(owner ? { ownerToken: dataToken } : { ownerSignInUrl: `${ARTIFACT_PATH}${slug}?owner=1` }),
-    });
+    }, card);
   }),
 });
 
