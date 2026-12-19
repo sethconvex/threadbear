@@ -274,6 +274,36 @@ test('remoteChecks leaves the checks here with no host, or no check.sh', () => {
   assert.deepEqual(calls, []);
 });
 
+test('localChecks runs check.sh here, with the data dir it was given and no release taken on trust', () => {
+  const root = withCheckSh();
+  const { io, calls } = fakeIo([{ status: 0 }]);
+  let env: Record<string, string> | undefined;
+  const io2 = { ...io, node: '/opt/node/bin/node', platform: 'darwin', spawn: (cmd: string, args: string[], opts: { cwd: string; env: Record<string, string>; stdio: [unknown, number, number] }) => {
+    env = opts.env;
+    assert.equal(opts.cwd, root);
+    return io.spawn(cmd, args, opts);
+  } };
+  assert.equal(steps.localChecks(root, '/data', { cwd: '/elsewhere', env: { PATH: '/bin' } }, io2), true);
+  assert.deepEqual(calls, [{ cmd: path.join(root, 'check.sh'), args: ['--runner', '--local'] }]);
+  assert.deepEqual(env, { PATH: '/bin', THREADBEAR_HOME: '/data', THREADBEAR_NODE: '/opt/node/bin/node', THREADBEAR_CHECK_TRUST_RELEASE: 'off' });
+});
+
+test('localChecks gives a failure one more go, and a second one stops the build', () => {
+  const fail = { status: 1, output: 'FAIL  runner unit tests\n' };
+  const flaky = fakeIo([fail, { status: 0 }]);
+  assert.equal(steps.localChecks(withCheckSh(), '/data', { env: {} }, { ...flaky.io, platform: 'darwin' }), true);
+  assert.equal(flaky.calls.length, 2);
+  const broken = fakeIo([fail, fail]);
+  assert.throws(() => steps.localChecks(withCheckSh(), '/data', { env: {} }, { ...broken.io, platform: 'darwin' }), steps.StepFailed);
+});
+
+test('localChecks leaves it to the plain steps on Windows or with no check.sh', () => {
+  const { io, calls } = fakeIo([]);
+  assert.equal(steps.localChecks(withCheckSh(), '/data', { env: {} }, { ...io, platform: 'win32' }), false);
+  assert.equal(steps.localChecks(tmpDir(), '/data', { env: {} }, { ...io, platform: 'darwin' }), false);
+  assert.deepEqual(calls, []);
+});
+
 // A deploy run by hand moves over to the Node the installed runner runs on
 // (deploy.mjs, Codex's review, 9 Nov 2026), read from what the LaunchAgent
 // or systemd unit starts.

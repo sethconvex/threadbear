@@ -110,6 +110,7 @@ const OPTIONS = {
   lines: { type: 'string', short: 'n' },
   follow: { type: 'boolean', short: 'f' },
   since: { type: 'string' },
+  send: { type: 'boolean' },
   summary: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;

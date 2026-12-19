@@ -157,6 +157,10 @@ Then('no PR panel is open', async function (this: ThreadbearWorld) {
   await this.until('no PR panels in the dock', (d) => prPanels(d).length === 0);
 });
 
+Then('{int} PR panels follow the thread', async function (this: ThreadbearWorld, count: number) {
+  await this.until(`${count} PR panels following the thread`, (d) => prPanels(d).filter((p) => p.perThread).length === count);
+});
+
 When('I move the PR panel {string} to the bottom of the window', async function (this: ThreadbearWorld, url: string) {
   await this.app.do({ cmd: 'dock-move', panel: `threadbear.pr:${url}`, edge: 'bottom' });
 });

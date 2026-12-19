@@ -40,6 +40,20 @@ Feature: Web pages in a thread's panels
     When I press Escape
     Then the panel shows the page "Panel home"
 
+  @panel.web @tour.intros @web-runtime
+  Scenario: A page's intro card comes up over the panel's page, not behind it
+    Given the web runtime is installed
+    And the pages' intros are on
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When I switch to the Scheduled view
+    Then the tour shows "Scheduled" as a single card
+    And the panel's page is out of sight under the card
+    When I go on in the tour
+    Then the panel shows the page "Panel home"
+
   # Chromium sizes the layer it draws a page in by adding each change of the
   # view's size to what it had, so half points left over built up: on 16 Nov
   # Mike's YouTube panel was drawn 12 points or more above where its clicks

@@ -505,6 +505,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `resolveArtifactAccessRequest` | owner only | makes a hosted page public or ignores pending visitor access requests for that page (API 129) |
 | `artifactPreview` | owner only | reads one hosted page by slug for the in-app viewer (API 140) |
 | `artifactsList` | owner only | lists every hosted page's title, link, visibility and path hash for the Live pages list, never the pages (API 137) |
+| `heldBackRows` | owner only | which rows hold the secret check's placeholder, by id, never their text (API 155) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |

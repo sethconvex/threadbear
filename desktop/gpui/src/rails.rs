@@ -21,6 +21,7 @@ use threadbear_core::juice;
 use threadbear_core::shortcuts::ShortcutCommand;
 use threadbear_core::task_badge::Tone;
 use threadbear_core::updates::NextVersion;
+use threadbear_dock::{DockDrop, DockEdge};
 
 /// The left bar's width: room for a name under each icon (set when the
 /// longest was "Connectors", a button here until later on 11 Dec 2026). The
@@ -650,6 +651,33 @@ impl Threadbear {
         crate::web_panels::keyboard_to_app(window);
     }
 
+    fn threads_button_folds(&self, cx: &App) -> bool {
+        self.mode == SidebarMode::Inbox
+            && !self.shows_home
+            && self.threads_showing(cx)
+            && self.activity_panel_showing(shell::THREADS, cx)
+    }
+
+    fn threads_button_tip(&self, cx: &App) -> String {
+        if self.threads_button_folds(cx) {
+            self.shortcut_tip("Hide Threads", ShortcutCommand::CollapseThreads)
+        } else {
+            self.shortcut_tip("Threads", ShortcutCommand::ShowInbox)
+        }
+    }
+
+    fn click_threads_button(&mut self, cx: &mut Context<Self>) {
+        if self.threads_button_folds(cx) {
+            self.set_threads_collapsed(true, cx);
+            return;
+        }
+        self.unfold_threads(cx);
+        self.dock.update(cx, |m, cx| {
+            m.show(shell::THREADS, &[], DockDrop::window(DockEdge::Left), cx)
+        });
+        self.set_mode(SidebarMode::Inbox, cx);
+    }
+
     /// The views at the top of the bar, the one on show lit.
     fn activity_views(&mut self, names: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let inbox_count = self.inbox_count(cx);
@@ -679,19 +707,12 @@ impl Threadbear {
             "Threads",
             mode == SidebarMode::Inbox,
         );
-        button.tip = self.shortcut_tip("Threads", ShortcutCommand::ShowInbox);
+        button.tip = self.threads_button_tip(cx);
         button.hint = self.shortcut_display(ShortcutCommand::ShowInbox);
         button.badge = Some(inbox_count);
         views.push(rail_button(
             button,
-            |this, _, cx| {
-                let already_inbox = this.mode == SidebarMode::Inbox && !this.shows_home;
-                this.unfold_threads(cx);
-                this.set_mode(SidebarMode::Inbox, cx);
-                if already_inbox {
-                    this.scroll_sidebar_to_top(cx);
-                }
-            },
+            |this, _, cx| this.click_threads_button(cx),
             cx,
         ));
         if self.task_workspace_on() {
@@ -918,7 +939,7 @@ impl Threadbear {
         // A login signed out, or whose sign-in ends within days, or with a
         // usage reset worth using: its row in the panel says which, with
         // Sign in… or Use a reset (usage.rs).
-        button.dot = threadbear_core::usage::usage_dot(&self.logins.accounts, crate::now_ms());
+        button.dot = threadbear_core::usage::usage_dot(&self.settled_accounts(), crate::now_ms());
         foot.push(rail_button(
             button,
             |this, _, cx| this.toggle_under_threads(shell::USAGE, cx),
@@ -1175,7 +1196,7 @@ impl Threadbear {
         use serde_json::json;
         let mode = self.mode;
         let mut activity = vec![
-            json!({ "title": "Threads", "badge": self.inbox_count(cx), "active": mode == SidebarMode::Inbox }),
+            json!({ "title": "Threads", "tip": self.threads_button_tip(cx), "badge": self.inbox_count(cx), "active": mode == SidebarMode::Inbox }),
         ];
         if self.task_workspace_on() {
             let badge = self.task_badge_summary(&self.task_badge_rules());

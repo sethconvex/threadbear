@@ -741,7 +741,9 @@ rollback covers a release that doesn't come up.
   way a thread's checks do, and run on this Mac at low priority only when
   no host answers. Mike, 9 Nov: six updates that morning each ran the
   whole unit suite on his M5 for ten minutes. With no check host they run
-  in the clone as before.
+  in the clone through `check.sh --runner --local` (`localChecks` in
+  `deploy-steps.mjs`), which skips test files that passed on this machine with
+  the same inputs, as a landing's check just did.
 - A commit that `tb land` checked on a check host isn't checked a second
   time. Main only moves to a commit a landing's check passed, and that
   check leaves a line in `threadbear-land-times.log`
@@ -758,12 +760,14 @@ rollback covers a release that doesn't come up.
   fork's runner ran the whole suite for each update before, 19 Nov). On 13 Nov each landing that changed the
   runner had the same tests run twice on the check hosts, five minutes
   apart (a build's `check.sh --runner` is those two steps and nothing
-  more): about two hours a day of the hosts. The checks still run for a
+  more): about two hours a day of the hosts. The checks aren't left out for a
   landing checked in its worktree (no check host, or none could take it):
   that check has the worktree's `node_modules`, usually a link to the main
   checkout's, which stays on the old packages after another thread lands an
   upgrade, and every file git ignores there, where a build's check has a
-  clean clone and packages installed from the lock. They also run for a
+  clean clone and packages installed from the lock. A test file is skipped
+  there only if it passed with the same packages installed; one that passed
+  only thanks to an ignored file is skipped too. They also run for a
   commit that reached main some other way (`scripts/sync-main.sh`, a push),
   and always on a machine that follows GitHub's main, which has no landings
   of its own to go by.

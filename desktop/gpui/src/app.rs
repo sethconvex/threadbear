@@ -3301,6 +3301,7 @@ impl Render for Threadbear {
         // below (a live page in the transcript drew over the viewer: Gemini's
         // review, 19 Nov).
         let tour = self.updates_panel.tour.is_open();
+        let intro = self.tour.tour.is_on() || self.hello.at.is_some();
         let pages = {
             let side = self.side.read(cx);
             crate::web_panels::sweeper(
@@ -3309,15 +3310,18 @@ impl Render for Threadbear {
                 self.share_popover.is_some()
                     || self.anything.is_some()
                     || side.viewer.is_open()
-                    || tour,
+                    || tour
+                    || intro,
             )
         };
         // Videos and PDFs in the system's views the same way (media_view.rs),
         // hidden under the picture viewer and the pane's own menus too.
         let media = {
             let side = self.side.read(cx);
-            let everything =
-                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open();
+            let everything = self.share_popover.is_some()
+                || self.anything.is_some()
+                || side.viewer.is_open()
+                || intro;
             let menus = self
                 .open_menu_at()
                 .into_iter()

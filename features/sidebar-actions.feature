@@ -118,6 +118,15 @@ Feature: Acting on a thread from its sidebar row
     And the "Hibernating" section lists "Morning brief"
     And the runner was asked to wake "Morning brief" when the Inbox empties
 
+  @sidebar.hibernate.presets
+  Scenario: A time picked for one thread is in the menu for the next
+    When I pick 9 am on the 4th of next January to wake "Morning brief"
+    Then the "Hibernating" section lists "Morning brief"
+    When I open the Hibernate menu for "Rename the Settings tabs"
+    Then the menu lists that picked time
+    When I choose that picked time in the menu
+    Then the "Hibernating" section lists "Rename the Settings tabs"
+
   # The calendar and the alert around it have no way in from a script on
   # either app; the GPUI one is checked by a picture for now.
   @manual @sidebar.hibernate.pick

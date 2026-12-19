@@ -693,6 +693,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   passed there: his main takes commits only through his check. Never in
   Mike's own copy (origin is mikecann/threadbear) or one with no origin;
   `THREADBEAR_CHECK_TRUST_RELEASE=off` turns it off.
+- A test file's key, and that of a step npm runs, also holds what's installed
+  (`node_modules/.package-lock.json` at the top and in `runner/`): a
+  worktree's link can lead to packages older than its lock file.
 - A failed run still records the files that passed, so the next check runs
   the ones that failed and whatever changed since, with no `--only`. A
   file with a test that skipped itself (no esbuild, not a Mac) isn't

@@ -34,6 +34,28 @@ Feature: The panels round the thread
     Then the Threads panel is showing
 
   @menu.view
+  Scenario: The activity bar's Threads button folds the open list away, and brings it back
+    When I click "Threads" in the activity bar
+    Then the Threads panel is folded away
+    When I click "Threads" in the activity bar
+    Then the Threads panel is showing
+    And the sidebar shows the "inbox" view
+
+  @menu.view
+  Scenario: The activity bar's Threads button goes back to the list from another view
+    When I click "Projects" in the activity bar
+    Then the sidebar shows the "projects" view
+    When I click "Threads" in the activity bar
+    Then the sidebar shows the "inbox" view
+    And the Threads panel is showing
+
+  @menu.view
+  Scenario: The activity bar's Threads button brings back a list hidden from the menu
+    When I choose "Hide Threads" from the menu bar
+    And I click "Threads" in the activity bar
+    Then the Threads panel is showing
+
+  @menu.view
   Scenario: The folded list stays folded when the app is opened again
     When I press "/" with "cmd"
     Then the Threads panel is folded away

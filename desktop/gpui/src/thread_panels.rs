@@ -720,11 +720,12 @@ impl Threadbear {
     /// After a dock layout change: a per-thread panel dragged out of its home
     /// group stays open across threads, closed views are dropped, and
     /// user-closed file/folder panels flush edits and update `pane_store`.
-    pub(crate) fn thread_tabs_layout_changed(
-        &mut self,
-        layout: &DockLayout,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn thread_tabs_layout_changed(&mut self, cx: &mut Context<Self>) {
+        // Changes arrive deferred: with several tabs opened at once, an
+        // earlier change's layout lacks the later ones, which would then
+        // count as dragged out.
+        let current = self.dock.read(cx).layout().clone();
+        let layout = &current;
         let switching = self.thread_panels.switching_context;
         let closed_files: Vec<String> = if switching {
             vec![]

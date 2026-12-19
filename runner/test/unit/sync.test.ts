@@ -14,7 +14,7 @@ import { nullLogger, type Logger } from '../../src/log.ts';
 import { AT_MAC_IDLE_MS, isAtMac } from '../../src/presence.ts';
 import { loadConfig, paths, readRunnerJson } from '../../src/config.ts';
 import { downgradeFetch, redirectTrap } from '../helpers/redirect-trap.ts';
-import { scrubText } from '../../src/redaction.ts';
+import { HELD_BACK, scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
@@ -783,7 +783,7 @@ type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]
 // What the fake deployment's photos were fetched from, across setupFull calls in a test.
 const downloads: string[] = [];
 
-function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
+function setupFull(opts: { scrubber?: Scrubber; cloudMachineId?: string; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
   const calls: Call[] = [];
   // In the order they finish, with hold() keeping some back.
   const landed: Call[] = [];
@@ -927,6 +927,7 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
     post,
     subscriber,
     secretBox: h.runner.secrets,
+    ...(opts.scrubber ? { scrubber: opts.scrubber } : {}),
   });
   return { h, sync, calls, push: (v) => onUpdate?.(v), applied, landed };
 }
@@ -5559,4 +5560,51 @@ test('cloud idle waits for a take and its receipt, rechecks pending work and fen
   await closing;
   assert.equal(sync.cloudQuiet(), null);
   assert.equal(calls.filter(c => c.fn === 'sync:takeCommand').length, 1);
+});
+
+test('what went up held back is sent again from the log, and only those rows', async () => {
+  let held: number[] = [];
+  const f = setupFull({ apiVersion: 155, answer: (fn, args) => (fn === 'sync:heldBackRows' ? { rows: args.table === 'messages' ? held.map((seq) => ({ id: args.threadId, seq })) : [], cursor: '', done: true } : undefined) });
+  const { h, sync } = f;
+  sync.start();
+  await sync.flushNow();
+  h.clock.advance(SYNC_COALESCE_MS);
+  const t = h.runner.create({ text: 'a first message', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.text('i1', 'the real words');
+  s.text('i2', `it said ${HELD_BACK}`);
+  s.result('completed');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  const up = messagesSent(f.calls);
+  const real = up.find((m) => m.text === 'the real words')!;
+  const quote = up.find((m) => m.text.startsWith('it said'))!;
+  held = [real.seq, quote.seq, 9999];
+  const since = '2000-01-01T00:00:00.000Z';
+
+  let from = f.calls.length;
+  const dry = await sync.resendHeldBack({ since, apply: false });
+  assert.deepEqual([dry.messages, dry.quotes, dry.missing], [1, 1, 1]);
+  assert.ok(!f.calls.slice(from).some((c) => c.kind === 'mutation' && c.fn === 'sync:appendMessages'));
+
+  from = f.calls.length;
+  await sync.resendHeldBack({ since, apply: true });
+  assert.deepEqual(messagesSent(f.calls.slice(from)).map((m) => m.seq), [real.seq, quote.seq]);
+  sync.stop();
+});
+
+test('nothing is sent again while the secret check fails', async () => {
+  const scrubber = new Scrubber({ env: {}, folders: false });
+  const f = setupFull({ apiVersion: 155, scrubber });
+  f.sync.start();
+  await f.sync.flushNow();
+  scrubber.known.mask = () => {
+    throw new Error('no');
+  };
+  scrubber.safeText('some text to check');
+  const from = f.calls.length;
+  await assert.rejects(f.sync.resendHeldBack({ since: '2000-01-01T00:00:00.000Z', apply: true }), /secret check has failed/);
+  assert.ok(!f.calls.slice(from).some((c) => c.fn === 'sync:heldBackRows' || c.fn === 'sync:appendMessages'));
+  f.sync.stop();
 });

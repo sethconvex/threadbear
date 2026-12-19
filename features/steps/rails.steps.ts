@@ -9,9 +9,8 @@ const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', P
 When('I click {string} in the activity bar', async function (this: ThreadbearWorld, title: string) {
   // Scheduled, Projects and Librarian are only there once the runner has
   // said it has them, which can come after the threads.
-  await this.until(`${title} in the activity bar`, (d) => d.rails?.activity.some((b) => b.title === title));
-  // The button's tooltip names it with its key, as in the Swift app.
-  await this.app.do({ cmd: 'click', tip: shortcut[title] ? `${title} (${shortcut[title]})` : title });
+  const button = await this.until(`${title} in the activity bar`, (d) => d.rails?.activity.find((b) => b.title === title));
+  await this.app.do({ cmd: 'click', tip: button.tip ?? (shortcut[title] ? `${title} (${shortcut[title]})` : title) });
 });
 
 When('I click {string} in the right rail', async function (this: ThreadbearWorld, title: string) {

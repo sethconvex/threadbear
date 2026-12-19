@@ -148,6 +148,17 @@ const keyOf = (tree, files, extra) => {
   return sha(lines.join('\n'));
 };
 
+// A worktree's node_modules can be a link to a checkout whose install is older
+// than its lock file, so the lock alone doesn't say what a pass ran with.
+const installedPackages = (root) => ['', 'runner'].map((dir) => {
+  const lock = path.join(dir, 'node_modules', '.package-lock.json');
+  try {
+    return `installed ${dir || '.'} ${sha(fs.readFileSync(path.join(root, lock)))}`;
+  } catch {
+    return `installed ${dir || '.'} none`;
+  }
+});
+
 // ---- steps ------------------------------------------------------------------
 
 // Top-level files a step's tools read (package.json, tsconfig, eslint config),
@@ -254,7 +265,7 @@ export function stepKey(tree, name, args, { root = '', tools = '' } = {}) {
       for (const f of tree.keys()) if (f.startsWith('runner/src/')) files.push(f);
     }
   }
-  return keyOf(tree, [...files, ...CHECK_FILES], [`step ${name}`, `args ${JSON.stringify(rel)}`, `node ${process.version}`, PLATFORM, tools]);
+  return keyOf(tree, [...files, ...CHECK_FILES], [`step ${name}`, `args ${JSON.stringify(rel)}`, `node ${process.version}`, PLATFORM, tools, ...(root && args.includes('npm') ? installedPackages(root) : [])]);
 }
 
 // ---- test files -------------------------------------------------------------
@@ -939,9 +950,10 @@ export function testKeys(root, tree, files, { withFiles = false } = {}) {
   const common = new Set([...CHECK_FILES, ...REPO_SETTINGS]);
   for (const f of TEST_FILES) for (const g of reader.closure(f)) common.add(g);
   const out = new Map();
+  const installed = installedPackages(root);
   for (const t of files) {
     const all = [...reader.closure(`runner/${t}`), ...common];
-    const key = keyOf(tree, all, ['test', `file ${t}`, `node ${process.version}`, PLATFORM]);
+    const key = keyOf(tree, all, ['test', `file ${t}`, `node ${process.version}`, PLATFORM, ...installed]);
     out.set(t, withFiles ? { key, files: all } : key);
   }
   return out;

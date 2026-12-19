@@ -165,7 +165,7 @@ export function checkHostsFrom(json) {
 // only what the runner's own tests cover, so a website or iPhone test can't
 // hold the runner back from main (update.ts keys a failure by runner/'s tree,
 // so fixing one of those wouldn't even retry it). With no check host (a fork,
-// a sandbox), the steps run here as before. Returns whether it ran them.
+// a sandbox), localChecks runs them here. Returns whether it ran them.
 //
 // No host with room, or none free for three hours before the check could
 // start, is the hosts' trouble, not main's: check-remote.sh exits with
@@ -207,6 +207,25 @@ export function remoteChecks(hosts, root, opts, io = {}) {
     say(`The second run passed (first run's output: ${e.logFile})`);
     return true;
   }
+}
+
+// home is passed on because a data dir of its own (a dev runner's) must keep out
+// of the real pass records.
+export function localChecks(root, home, opts, io = {}) {
+  const { say = console.log, node = process.execPath, platform = process.platform } = io;
+  const checkSh = path.join(root, 'check.sh');
+  if (platform === 'win32' || !fs.existsSync(checkSh)) return false;
+  const env = { ...opts.env, THREADBEAR_HOME: home, THREADBEAR_NODE: node, THREADBEAR_CHECK_TRUST_RELEASE: 'off' };
+  const run = (name) => step(name, checkSh, ['--runner', '--local'], { ...opts, cwd: root, env }, io);
+  try {
+    run('Typecheck and unit tests');
+  } catch (e) {
+    if (!(e instanceof StepFailed)) throw e;
+    say('Running what failed once more, in case that was a flaky test.');
+    run('Typecheck and unit tests, again');
+    say(`The second run passed (first run's output: ${e.logFile})`);
+  }
+  return true;
 }
 
 // The full suite runs files in parallel on a Mac that's usually busy with

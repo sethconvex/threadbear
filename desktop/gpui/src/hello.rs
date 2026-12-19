@@ -32,12 +32,14 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Styled
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use threadbear_core::devices::{DeviceList, Kind, Qr};
 use threadbear_core::hello::{self as rules, AgentState, Card, Pose};
-use threadbear_core::sign_in::SignInAccount;
+use threadbear_core::logins::Account;
+use threadbear_core::sign_in::{SignInAccount, TOKEN_FILE};
 
 const CARD_WIDTH: f32 = 470.;
 const BEAR_HEIGHT: f32 = 104.;
@@ -75,6 +77,7 @@ pub(crate) fn bear(pose: Pose) -> Arc<Image> {
 struct Adding {
     id: String,
     dir: PathBuf,
+    _watch: Task<()>,
 }
 
 #[derive(Default)]
@@ -192,7 +195,6 @@ impl Threadbear {
         self.hello.qr = None;
         self.hello.signing = None;
         self.hello.sign_watch = None;
-        self.hello_drop_unfinished_login();
         self.settings.saved.tour_seen = Some(true);
         self.save_settings_soon(cx);
         if new_thread {
@@ -244,7 +246,7 @@ impl Threadbear {
             );
         }
         self.hello.signing = Some(id.clone());
-        self.hello_watch_sign_in(id, cx);
+        self.hello.sign_watch = Some(self.hello_watch_sign_in(id, cx));
         cx.notify();
     }
 
@@ -253,15 +255,15 @@ impl Threadbear {
     /// it's done rather than at the runner's next sweep, up to ten minutes
     /// later (Mike on Tinker Desk, 18 Nov: "it didn't change after I
     /// connected Claude"). Stops when the row does, or after 15 minutes.
-    fn hello_watch_sign_in(&mut self, id: String, cx: &mut Context<Self>) {
+    fn hello_watch_sign_in(&self, id: String, cx: &mut Context<Self>) -> Task<()> {
         let client = self.client.clone();
-        self.hello.sign_watch = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             for _ in 0..300 {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let waiting = this
                     .update(cx, |this, _| {
                         this.hello.signing.as_deref() == Some(id.as_str())
-                            || this.hello.adding.as_ref().is_some_and(|a| a.id == id)
+                            || this.adding_login() == Some(id.as_str())
                     })
                     .unwrap_or(false);
                 if !waiting {
@@ -290,20 +292,49 @@ impl Threadbear {
                     return;
                 }
             }
-        }));
+            this.update(cx, |this, cx| {
+                if this.adding_login() == Some(id.as_str()) {
+                    this.cancel_add_login(cx);
+                }
+            })
+            .ok();
+        })
+    }
+
+    pub(crate) fn adding_login(&self) -> Option<&str> {
+        self.hello
+            .adding
+            .as_ref()
+            .map(|a| a.id.as_str())
+            .filter(|id| !self.hello_signed_in(id))
+    }
+
+    /// A login being added reads as signed out, which would warn about a
+    /// sign-in that's under way.
+    pub(crate) fn settled_accounts(&self) -> Cow<'_, [Account]> {
+        match self.adding_login() {
+            Some(id) if self.logins.account(id).is_some() => self
+                .logins
+                .accounts
+                .iter()
+                .filter(|a| a.id != id)
+                .cloned()
+                .collect(),
+            _ => Cow::Borrowed(&self.logins.accounts),
+        }
     }
 
     /// Another Claude login: a claude-N folder in the runner's `accounts`
     /// (how the guide says to add one), and Terminal on its sign-in.
-    fn hello_add_login(&mut self, cx: &mut Context<Self>) {
-        if self.hello.adding.is_some() {
+    pub(crate) fn add_login(&mut self, cx: &mut Context<Self>) {
+        if self.adding_login().is_some() {
             return;
         }
-        let id = rules::next_login_id(&self.logins.accounts);
-        let dir = threadbear_client::config::RunnerConfig::from_env()
+        let folders = threadbear_client::config::RunnerConfig::from_env()
             .home
-            .join("accounts")
-            .join(&id);
+            .join("accounts");
+        let id = rules::next_login_id(&self.logins.accounts, |id| folders.join(id).exists());
+        let dir = folders.join(&id);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.error_message = Some(format!("Couldn't make a folder for another login: {e}"));
             cx.notify();
@@ -318,11 +349,12 @@ impl Threadbear {
             },
             cx,
         );
+        let watch = self.hello_watch_sign_in(id.clone(), cx);
         self.hello.adding = Some(Adding {
-            id: id.clone(),
+            id,
             dir,
+            _watch: watch,
         });
-        self.hello_watch_sign_in(id, cx);
         cx.notify();
     }
 
@@ -333,23 +365,52 @@ impl Threadbear {
             .is_some_and(|a| a.email.as_deref().is_some_and(|e| !e.is_empty()) && !a.signed_out)
     }
 
-    /// The folder for another login that was never signed in to goes again,
-    /// so it doesn't sit in the pools as a login that can't run anything.
-    /// Only the one this app made, and only while it's still without one.
-    fn hello_drop_unfinished_login(&mut self) {
+    /// An unfinished login's folder would sit in the pools as a login that
+    /// can't run anything, so it's deleted, but never with an account in it.
+    pub(crate) fn cancel_add_login(&mut self, cx: &mut Context<Self>) {
+        let signed_in = self.adding_login().is_none();
         let Some(adding) = self.hello.adding.take() else {
             return;
         };
-        if self.hello_signed_in(&adding.id) || adding.dir.join(".claude.json").exists() {
+        cx.notify();
+        if signed_in || adding.dir.join(TOKEN_FILE).exists() {
             return;
         }
-        if adding
-            .dir
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("claude-"))
-        {
-            let _ = std::fs::remove_dir_all(&adding.dir);
+        let json = match std::fs::read_to_string(adding.dir.join(".claude.json")) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return,
+        };
+        if rules::has_account(json.as_deref()) {
+            return;
         }
+        if let Err(e) = std::fs::remove_dir_all(&adding.dir) {
+            self.show_error(
+                format!("Couldn't remove the unfinished login's folder: {e}"),
+                cx,
+            );
+            return;
+        }
+        self.logins.accounts.retain(|a| a.id != adding.id);
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = crate::call(
+                client,
+                "accounts.recheck",
+                json!({ "accountId": adding.id }),
+            )
+            .await;
+            if let Ok(v) = res {
+                this.update(cx, |this, cx| {
+                    if v["accounts"].is_array() {
+                        this.logins.set_accounts(&v["accounts"]);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     // Where threads start.
@@ -844,7 +905,7 @@ impl Threadbear {
             .render(cx, {
                 let app = cx.entity().downgrade();
                 move |_, _, cx| {
-                    app.update(cx, |this, cx| this.hello_add_login(cx)).ok();
+                    app.update(cx, |this, cx| this.add_login(cx)).ok();
                 }
             });
             let detail = if busy {

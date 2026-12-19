@@ -304,6 +304,7 @@ async function storeArtifact(
     if (oldStorageId && oldStorageId !== validated.storageId && opts.deps) {
       await opts.deps.freeStorage(oldStorageId);
     }
+    if (nextVisibility === 'public') await drawCard(ctx, opts.slug);
     return {
       ok: true,
       url: artifactUrl(opts.slug),
@@ -343,6 +344,7 @@ async function storeArtifact(
     ...(opts.source ? { source: opts.source } : {}),
     updatedAt: now,
   });
+  if (nextVisibility === 'public') await drawCard(ctx, fresh);
   return {
     ok: true,
     url: artifactUrl(fresh),
@@ -453,6 +455,7 @@ export async function manageArtifact(
       updatedAt: Date.now(),
     });
     if (change.visibility === 'public') {
+      await drawCard(ctx, current.slug);
       await settlePendingAccessRequests(ctx, current.slug, 'APPROVE');
     }
     return { url, visibility: change.visibility, digest, hasTables, changed: true };
@@ -1326,9 +1329,16 @@ export async function resolveArtifactAccessRequest(
       visibility: 'public',
       updatedAt: Date.now(),
     });
+    await drawCard(ctx, current.slug);
   }
   await settlePendingAccessRequests(ctx, row.slug, 'APPROVE');
   return { ok: true, slug: row.slug, visibility: 'public', changed: true };
+}
+
+// Ahead of the first share: a cold render takes several seconds, longer than
+// some link previews wait.
+async function drawCard(ctx: MutationCtx, slug: string) {
+  await ctx.scheduler.runAfter(0, internal.artifactCardRender.render, { slug });
 }
 
 async function dropCard(ctx: MutationCtx, slug: string) {

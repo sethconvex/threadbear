@@ -737,4 +737,8 @@
 //    is already built ("" for one that would start new work), so a Mac
 //    reading another runner's thread, the phone and the website mark those
 //    answers Ready. A runner sends it only to a backend of 154 or later.
-export const API_VERSION = 154;
+// 155: sync:heldBackRows (owner key only): which stored rows hold the secret
+//    check's placeholder, for the runner to send those again. appendMessages
+//    no longer puts a placeholder over real text, and a message sent again
+//    with new text keeps which of its buttons were pressed.
+export const API_VERSION = 155;

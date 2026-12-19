@@ -562,7 +562,11 @@ impl Threadbear {
             format!("Open pull request #{}", pr.number),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.open_pr_panel(&url, cwd.clone(), cx);
+            if crate::reply_links::prs_in_pane() {
+                this.open_pr_panel(&url, cwd.clone(), cx);
+            } else {
+                crate::open_gate::open_web(&url, cx);
+            }
         }))
         .into_any_element()
     }

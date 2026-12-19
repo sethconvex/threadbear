@@ -1185,7 +1185,8 @@ with a slash, such as a file path, goes to the agent as words.
 To put a thread away for a while, hibernate it: hover its row and press
 the moon, or use the Thread menu or the ... menu. Pick when it should
 come back: in an hour, this evening, tomorrow, next Monday, or a day on a calendar and a
-time of your own. It leaves the list, its agent stops, and it comes back marked unread
+time of your own. On the Mac, the last time you picked that way stays in the menu until it
+passes, so the next thread can go away until the same day in one click. It leaves the list, its agent stops, and it comes back marked unread
 when the time comes. Its row says Woke up until you open it, and the
 thread says how long it was away, beside a bear that's only just got up. Hibernating threads wait in the Hibernating section at
 the foot of the list, soonest to wake first. Hibernate the thread you have
@@ -1443,11 +1444,13 @@ The View menu has the rest: Show or Hide Threads (⌃⌘S) for the list,
 Collapse or Expand Threads (⌘/), which folds the list away while the bar
 of icons on the left stays, gives its room to the thread, and brings it
 back at the same width (clicking Threads, Scheduled, Projects or
-Librarian in that bar brings it back too),
+Librarian in that bar brings it back too, and clicking Threads while the
+list is open folds it away),
 Show or Hide Sidebar Panels (⇧⌘B), which closes
 whichever of Updates, Usage or Setup are open and
 keeps the list, then brings the same ones back,
-Show or Hide Panels (⌥⌘P) for the panels beside the thread, Show or Hide
+Show or Hide Panels (⌥⌘P) for the panels beside the thread, pull requests
+and files you've moved elsewhere in the window included, Show or Hide
 Terminal (⌘J), and Reset Panel Layout, which puts everything back how it
 started. Threadbear remembers your layout between launches.
 
@@ -1630,7 +1633,8 @@ files out of Highlights into other apps.
 A GitHub pull request link clicked in a reply,
 or a row under Pull requests in Highlights, opens as a panel beside Highlights instead of your
 browser, as does Open in Panel in its right-click menu (⌘-click still goes to
-the browser). In the desktop app only, and it needs the `gh` command line
+the browser). To send them all to your browser, turn off Settings > General >
+Panels > Open pull requests in the pane. In the desktop app only, and it needs the `gh` command line
 tool installed and signed in (`gh auth login`); it acts on GitHub as
 whoever that is. A PR link in a reply has GitHub's pull request mark before
 it: green while it's open, grey as a draft, purple once merged and red if
@@ -2303,10 +2307,16 @@ into the same turn after the first, as they would have without it. A thread
 that's still warm, a shorter one, a slash command and Codex threads are
 left alone.
 
-To add another login, such as a second Claude subscription, give it a
-folder of its own under `accounts` in Threadbear's data folder, named
-`claude-1` (then `claude-2` and so on, or `codex-1` for Codex), and sign in
-there in Terminal:
+To add another Claude account, such as a second subscription, open Usage
+and click **Add a Claude account** at the bottom of the Claude card. It
+opens Terminal to sign in, then makes a token so the login lasts a year.
+The row waits until you've signed in, and the account then shows in the
+card and the account menu. Cancel stops waiting and takes the unfinished
+login away; so does 15 minutes without a sign-in.
+
+To add a Codex login, or a Claude one by hand, give it a folder of its own
+under `accounts` in Threadbear's data folder, named `codex-1` or `claude-1`
+(then `claude-2` and so on), and sign in there in Terminal:
 
 ```
 CLAUDE_CONFIG_DIR=~/Library/Application\ Support/Threadbear/accounts/claude-1 claude

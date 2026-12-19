@@ -150,7 +150,8 @@ or first paragraph of 40 characters or more, read from its first 128 KB
 (`convex/artifactCard.ts`). The title also replaces the file name ("index")
 in the browser tab. The preview image is `GET /a/<slug>/card.png`, a
 1200×630 card in Allo and Caveat with the bear, drawn by resvg in a Node
-action (`convex/artifactCardRender.ts`) on first request and kept in
+action (`convex/artifactCardRender.ts`) as soon as a page is public or a
+public page changes (on request if that hasn't finished), and kept in
 `artifactCards` until the page's digest changes. A private page has no card
 and no preview tags.
 

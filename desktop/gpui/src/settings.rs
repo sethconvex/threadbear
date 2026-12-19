@@ -149,6 +149,8 @@ pub struct Saved {
     pub tour_seen: Option<bool>,
     /// Newest release whose invitation was opened or dismissed on this desktop.
     pub last_release_tour: Option<String>,
+    /// The last time chosen in Hibernate's Pick a time, in Unix ms.
+    pub last_picked_snooze: Option<i64>,
     /// `setupHidden`: Finish setting up's Hide this list (setup_panel.rs).
     pub setup_hidden: Option<bool>,
     /// The pages' one-card intros seen, by name ("projects"): the Swift app's

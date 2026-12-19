@@ -78,3 +78,22 @@ test('the stored-rows scrub drops answers its text no longer says, even when not
   assert.ok(!JSON.stringify(s.rows('messages')).includes('hunter2'));
   assert.equal(s.rows('messages').find((r) => r._id === id)?.text, 'password:\n[redacted]');
 });
+
+test('a held-back row takes its real text, real text never becomes a placeholder, and pressed buttons stay pressed', async () => {
+  const s = await setup();
+  const held = '[held back: the secret check failed]';
+  const row = (seq: number, text: string, more = {}) => ({ threadId: 'A', seq, role: 'assistant', text, at: 'now', ...more });
+  const button = { id: 'b1', title: 'Go', kind: 'start' };
+  await call(s.ctx, sync.appendMessages, { key: OWNER, messages: [row(1, held, { buttons: [{ ...button, pressedThreadId: 't2' }] }), row(2, 'kept as it is'), row(3, 'same words', { wokeBy: [{ kind: 'x', description: held }] })] });
+  const find = async (args = {}) => call(s.ctx, sync.heldBackRows, { key: OWNER, table: 'messages', threadId: 'A', cursor: null, ...args });
+  assert.deepEqual((await find()).rows, [{ id: 'A', seq: 1 }, { id: 'A', seq: 3 }]);
+  await assert.rejects(find({ key: MINI_KEY }));
+  const before = s.rows('messages').find((r) => r.seq === 2);
+  await call(s.ctx, sync.appendMessages, { key: OWNER, messages: [row(1, 'the real words', { buttons: [button] }), row(2, held), row(3, 'same words', { wokeBy: [{ kind: 'x', description: 'a build' }] })] });
+  const rows = s.rows('messages').sort((a, b) => a.seq - b.seq);
+  assert.equal(rows[0]!.text, 'the real words');
+  assert.equal(rows[0]!.buttons[0].pressedThreadId, 't2');
+  assert.deepEqual(rows[1], before);
+  assert.equal(rows[2]!.wokeBy[0].description, 'a build');
+  assert.deepEqual((await find()).rows, []);
+});

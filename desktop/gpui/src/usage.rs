@@ -31,6 +31,7 @@ use std::collections::HashSet;
 use crate::style::px;
 use crate::tips::Tip as _;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -591,7 +592,11 @@ impl Threadbear {
             |l| {
                 rules::thread_honey(
                     l.usage_pools.as_deref().unwrap_or(&l.pools),
-                    &l.accounts,
+                    &if runner.is_none() {
+                        self.settled_accounts()
+                    } else {
+                        Cow::Borrowed(l.accounts.as_slice())
+                    },
                     pool.as_deref(),
                     &account,
                     now_ms(),
@@ -648,7 +653,9 @@ impl Threadbear {
         let now = now_ms();
         let zone = Local;
         let p = palette(cx);
-        let accounts = &self.logins.accounts;
+        let settled = self.settled_accounts();
+        let accounts: &[Account] = &settled;
+        let adding = self.adding_login().is_some();
         let stats = self.usage.stats.as_ref();
         // Until it's been drawn once, about the width it docks at.
         let width = Some(self.usage.width.get())
@@ -707,7 +714,7 @@ impl Threadbear {
         // they're in a menu on its header too (`usage_panel_buttons`).
         let (open, finding, resetting) =
             (&self.usage.open, &self.usage.finding_work, &self.resetting);
-        for card in rules::cards_named(
+        let cards = rules::cards_named(
             &self.logins.pools,
             accounts,
             stats,
@@ -715,9 +722,12 @@ impl Threadbear {
             now,
             &zone,
             |p| self.logins.provider_title(p),
-        ) {
+        );
+        let add_to = rules::add_account_card(&cards);
+        for card in &cards {
+            let add = (add_to == Some(card.id.as_str())).then(|| add_account_row(adding, &p, cx));
             column = column.child(pool_card(
-                &card, accounts, open, finding, resetting, content, dark, now, &p, cx,
+                card, accounts, open, finding, resetting, content, dark, now, add, &p, cx,
             ));
         }
         if let Some(footer) = rules::footer(accounts, now, &zone) {
@@ -776,7 +786,8 @@ impl Threadbear {
     pub(crate) fn usage_dump(&self, cx: &App) -> Value {
         let now = now_ms();
         let zone = Local;
-        let accounts = &self.logins.accounts;
+        let settled = self.settled_accounts();
+        let accounts: &[Account] = &settled;
         let stats = self.usage.stats.as_ref();
         let icon = self.honey_icon();
         let mut notes = Vec::new();
@@ -842,6 +853,7 @@ impl Threadbear {
                     "more": l.more,
                 }))).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
+            "addAccount": rules::add_account_card(&rules::cards_named(&self.logins.pools, accounts, stats, self.usage.show_model_weeks, now, &zone, |p| self.logins.provider_title(p))).map(|card| json!({ "card": card, "busy": self.adding_login().is_some() })),
             "notes": notes,
             // Settings › General › Usage's switch: what it says and whether
             // it's on, while some login has a model's own week to switch.
@@ -1530,6 +1542,7 @@ fn pool_card(
     content: f32,
     dark: bool,
     now: i64,
+    add: Option<AnyElement>,
     p: &Palette,
     cx: &mut Context<Threadbear>,
 ) -> AnyElement {
@@ -1578,8 +1591,99 @@ fn pool_card(
     v_flex()
         .gap(px(8.))
         .child(header)
-        .child(card_box(rows, p))
+        .child(card_box(rows.children(add), p))
         .into_any_element()
+}
+
+fn add_account_row(adding: bool, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
+    let words = |title: &'static str, detail: &'static str| {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(1.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg)
+                    .truncate()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(p.tertiary)
+                    .line_clamp(2)
+                    .child(detail),
+            )
+    };
+    let mark = div()
+        .flex_none()
+        .size(px(RING))
+        .flex()
+        .items_center()
+        .justify_center();
+    let row = h_flex()
+        .w_full()
+        .gap(px(10.))
+        .items_center()
+        .px(px(8.))
+        .py(px(7.))
+        .rounded(px(6.));
+    if adding {
+        let hover = p.bar_track;
+        return row
+            .child(
+                mark.child(
+                    crate::spinner::Spinner::new()
+                        .with_size(px(16.))
+                        .color(p.secondary),
+                ),
+            )
+            .child(words(
+                "Adding a Claude account",
+                "Finish signing in in Terminal and your browser",
+            ))
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("usage-add-account-cancel")
+                        .flex_none()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(p.fg)
+                        .bg(p.divider)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover)),
+                    "Stop waiting and don't add this account",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_add_login(cx)))
+                .child("Cancel"),
+            )
+            .into_any_element();
+    }
+    let hover = p.bar_track;
+    crate::highlights::tipped(
+        row.id("usage-add-account")
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover)),
+        "Sign in to another Claude account in Terminal, for a year. Threads move to it when one runs low",
+    )
+    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_login(cx)))
+    .child(
+        mark.rounded_full()
+            .border_1()
+            .border_dashed()
+            .border_color(p.tertiary)
+            .child(icon("plus", 13., p.secondary)),
+    )
+    .child(words("Add a Claude account", "Opens Terminal to sign in"))
+    .into_any_element()
 }
 
 /// A login's row in a pool's card, for remembering it's open: a login can
