@@ -153,3 +153,19 @@ Feature: Pull requests open beside the thread
     Then no PR panel is open
     When I choose "Show Panels" from the menu bar
     Then the PR "https://github.com/acme/app/pull/72" is open as a normal panel beside Highlights
+
+  @pane.prs @menu.view
+  Scenario: Hide Panels closes every PR tab after they've come back with their thread
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    And I follow the PR link "https://github.com/acme/app/pull/73" in the thread
+    And I follow the PR link "https://github.com/acme/app/pull/74" in the thread
+    And I open the thread "Draft the release notes for 0.4"
+    Then no PR panel is open
+    When I open the thread "Make uploads resume after a crash"
+    Then 3 PR panels follow the thread
+    When I choose "Hide Panels" from the menu bar
+    Then no PR panel is open
+    When I choose "Show Panels" from the menu bar
+    Then 3 PR panels follow the thread
+    When I choose "Hide Panels" from the menu bar
+    Then no PR panel is open

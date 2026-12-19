@@ -1089,7 +1089,7 @@ impl Threadbear {
         // Threads' own panels, per-thread PR/file/folder panels and the main
         // panel's tabs update before saving so dragged-out panels are kept.
         self.thread_panels_layout_changed(&layout, cx);
-        self.thread_tabs_layout_changed(&layout, cx);
+        self.thread_tabs_layout_changed(cx);
         self.review_panels_layout_changed(&layout, cx);
         if !self.thread_panels.switching_context
             && self.tasks.active_drawer.is_some()
