@@ -241,7 +241,7 @@ export class KnownValues {
   adopt(values: string[]): void {
     this.sticky = new Set(values);
     this.sources.clear();
-    this.pattern = undefined;
+    this.needles = undefined;
   }
 
   // A value just learned for certain: an answer to ask_secret, the moment it's
@@ -516,16 +516,15 @@ export class KnownValues {
   // that runs on into `before` or `after` (the text either side of the
   // piece), which on its own it would only show half of.
   maskBetween(text: string, before: string, after: string): string {
-    const re = this.compiled();
-    if (!re || (!before && !after)) return this.mask(text);
+    const needles = this.compiled();
+    if (!needles.size || (!before && !after)) return this.mask(text);
     const lo = before.length;
     const hi = lo + text.length;
     let head = 0;
     let tail = text.length;
-    for (const m of (before + text + after).matchAll(re)) {
-      const end = m.index + m[0].length;
-      if (m.index < lo && end > lo) head = Math.max(head, Math.min(end, hi) - lo);
-      if (m.index < hi && end > hi) tail = Math.min(tail, Math.max(m.index, lo) - lo);
+    for (const [start, end] of this.spans(before + text + after, needles)) {
+      if (start < lo && end > lo) head = Math.max(head, Math.min(end, hi) - lo);
+      if (start < hi && end > hi) tail = Math.min(tail, Math.max(start, lo) - lo);
     }
     // The last piece: a value cut off at the very end that started in the one before.
     if (!after && before) {

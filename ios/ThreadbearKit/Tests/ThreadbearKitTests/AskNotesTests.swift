@@ -20,7 +20,7 @@ struct AskNotesTests {
         #expect(PhoneAsk(action: "x", options: ["A"]).note(0) == nil)
     }
 
-    /// `optionBuilt` (backend API 142) says where each answer is already
+    /// `optionBuilt` (backend API 154) says where each answer is already
     /// built; `built` gives the place only when the list has one per option.
     @Test func builtAnswersAreReady() throws {
         let json = #"{"action":"Which layout?","options":["Grid","Cards"],"optionBuilt":["/tmp/slot-3",""],"suggested":0}"#
