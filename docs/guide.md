@@ -1110,7 +1110,8 @@ with a slash, such as a file path, goes to the agent as words.
 To put a thread away for a while, hibernate it: hover its row and press
 the moon, or use the Thread menu or the ... menu. Pick when it should
 come back: in an hour, this evening, tomorrow, next Monday, or a day on a calendar and a
-time of your own. It leaves the list, its agent stops, and it comes back marked unread
+time of your own. On the Mac, the last time you picked that way stays in the menu until it
+passes, so the next thread can go away until the same day in one click. It leaves the list, its agent stops, and it comes back marked unread
 when the time comes. Its row says Woke up until you open it, and the
 thread says how long it was away, beside a bear that's only just got up. Hibernating threads wait in the Hibernating section at
 the foot of the list, soonest to wake first. Hibernate the thread you have

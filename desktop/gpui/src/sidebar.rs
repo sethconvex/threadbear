@@ -1336,6 +1336,26 @@ impl Threadbear {
         self.leave_selection(&id, next, window, cx);
     }
 
+    pub(crate) fn snooze_date(&self, preset: &str) -> i64 {
+        rows::snooze_date(
+            preset,
+            &rows::local_now(),
+            self.settings.saved.last_picked_snooze,
+        )
+    }
+
+    pub(crate) fn snooze_picked(
+        &mut self,
+        id: String,
+        until_ms: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.saved.last_picked_snooze = Some(until_ms);
+        self.save_settings_soon(cx);
+        self.snooze_row(id, until_ms, false, window, cx);
+    }
+
     /// Asks whether a runner restart is waiting. The runner says so to every
     /// client while one is (`runner.notice`), and on connect there may be one.
     pub(crate) fn refresh_restart(&mut self, cx: &mut Context<Self>) {
@@ -1660,11 +1680,11 @@ impl Threadbear {
             MenuAction::ShouldHaveShown => self.should_have_shown(&id, cx),
             MenuAction::Wake => self.wake_row(&id, cx),
             MenuAction::Hibernate(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
+                let until = self.snooze_date(preset);
                 self.snooze_row(id, until, false, window, cx);
             }
             MenuAction::HibernateOrEmptyInbox(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
+                let until = self.snooze_date(preset);
                 self.snooze_row(id, until, true, window, cx);
             }
             MenuAction::HibernateUntilRestart => self.snooze_until_restart(id, window, cx),
@@ -1909,21 +1929,22 @@ impl Threadbear {
     /// Inbox empties (another runner's can't yet: hibernation.md, "Or if inbox empties").
     fn snooze_menu_rows(&self, local: bool) -> Vec<MenuRow> {
         let now = rows::local_now();
-        let mut items: Vec<MenuRow> = rows::snooze_presets(&now)
-            .into_iter()
-            .map(|p| {
-                let row = MenuRow::item(p.title, p.symbol(), MenuAction::Hibernate(p.id));
-                if local {
-                    row.with_trailing(
-                        "tray",
-                        rows::OR_EMPTY_INBOX_TIP,
-                        MenuAction::HibernateOrEmptyInbox(p.id),
-                    )
-                } else {
-                    row
-                }
-            })
-            .collect();
+        let mut items: Vec<MenuRow> =
+            rows::snooze_presets(&now, self.settings.saved.last_picked_snooze)
+                .into_iter()
+                .map(|p| {
+                    let row = MenuRow::item(&p.title, p.symbol(), MenuAction::Hibernate(p.id));
+                    if local {
+                        row.with_trailing(
+                            "tray",
+                            rows::OR_EMPTY_INBOX_TIP,
+                            MenuAction::HibernateOrEmptyInbox(p.id),
+                        )
+                    } else {
+                        row
+                    }
+                })
+                .collect();
         // Only while a restart is waiting, so a thread holding it up can go
         // away now and come back after (`app.restartPending`).
         if self.client.restart().is_pending() {
@@ -2338,7 +2359,7 @@ impl Threadbear {
                     };
                     let id = id.clone();
                     entity
-                        .update(cx, |this, cx| this.snooze_row(id, ms, false, window, cx))
+                        .update(cx, |this, cx| this.snooze_picked(id, ms, window, cx))
                         .ok();
                     true
                 })
@@ -5689,8 +5710,9 @@ pub(crate) fn automation(
                 let seconds = cmd["seconds"].as_f64().unwrap_or(3600.);
                 let or_empty = cmd["orEmptyInbox"].as_bool().unwrap_or(false);
                 let until = now_ms() + (seconds * 1000.) as i64;
-                app.update(cx, |t, cx| {
-                    t.snooze_row(id.clone(), until, or_empty, window, cx)
+                app.update(cx, |t, cx| match cmd["pickedAt"].as_i64() {
+                    Some(picked) => t.snooze_picked(id.clone(), picked, window, cx),
+                    None => t.snooze_row(id.clone(), until, or_empty, window, cx),
                 });
             }
             Ok(json!(format!("ok {id}")))

@@ -119,6 +119,29 @@ When('I choose the inbox button on {string} in the menu', async function (this: 
   await this.app.do({ cmd: 'menu-popover', click: title, trailing: true });
 });
 
+function nextJanuary4(): { at: number; title: string } {
+  const now = new Date();
+  let at = new Date(now.getFullYear(), 0, 4, 9);
+  if (at.getTime() - now.getTime() < 14 * 86_400_000) at = new Date(now.getFullYear() + 1, 0, 4, 9);
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][at.getDay()]!;
+  const year = at.getTime() - now.getTime() > 300 * 86_400_000 ? ` ${at.getFullYear()}` : '';
+  return { at: at.getTime(), title: `${day} 4 Jan${year}, 9 am` };
+}
+
+When('I pick 9 am on the 4th of next January to wake {string}', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'snooze', id: t.id, pickedAt: nextJanuary4().at });
+});
+
+Then('the menu lists that picked time', async function (this: ThreadbearWorld) {
+  const shown = listIn(await this.app.do({ cmd: 'menu-popover' }));
+  assert.ok(shown.includes(nextJanuary4().title), `${nextJanuary4().title} not in: ${shown.join(' | ')}`);
+});
+
+When('I choose that picked time in the menu', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'menu-popover', click: nextJanuary4().title });
+});
+
 // The sidebar moves the row at once, before the snooze reaches the runner, so
 // asked straight after, a slow runner (stress's `slow`, up to 400 ms late)
 // hadn't had it yet (3 Dec): ask it again till it has, or 15 s.
