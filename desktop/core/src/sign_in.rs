@@ -152,6 +152,33 @@ pub fn script_named(account: &SignInAccount, cli_path: &str, command: &str, name
     )
 }
 
+/// Whether a login's folder may have a year-long token, named as
+/// claude_token.py names it. True when that can't be worked out: callers
+/// delete the folder on false, and the token is no use without it.
+#[cfg(unix)]
+pub fn may_have_year_token(login: &std::path::Path, home: &std::path::Path) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(meta), Ok(real)) = (std::fs::metadata(login), std::fs::canonicalize(login)) else {
+        return true;
+    };
+    // The helper hashes the NFC form, which only ASCII is sure to be in already.
+    let Some(real) = real.to_str().filter(|p| p.is_ascii()) else {
+        return true;
+    };
+    let key = Sha256::digest(format!("{real}:{}:{}", meta.dev(), meta.ino()));
+    home.join("secrets")
+        .join(format!("claude-year-{key:x}.json"))
+        .try_exists()
+        .unwrap_or(true)
+}
+
+/// The helper needs a pseudo-terminal, so it makes no tokens here.
+#[cfg(not(unix))]
+pub fn may_have_year_token(_login: &std::path::Path, _home: &std::path::Path) -> bool {
+    false
+}
+
 /// Year-long token…: Terminal on `claude setup-token` for one Claude login,
 /// through claude_token.py, which takes the token from what it prints and
 /// writes it under the local runner's secrets folder. The helper is part of this app, so

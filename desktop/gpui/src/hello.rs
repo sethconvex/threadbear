@@ -39,7 +39,7 @@ use std::time::Duration;
 use threadbear_core::devices::{DeviceList, Kind, Qr};
 use threadbear_core::hello::{self as rules, AgentState, Card, Pose};
 use threadbear_core::logins::Account;
-use threadbear_core::sign_in::{SignInAccount, TOKEN_FILE};
+use threadbear_core::sign_in::{may_have_year_token, SignInAccount};
 
 const CARD_WIDTH: f32 = 470.;
 const BEAR_HEIGHT: f32 = 104.;
@@ -373,7 +373,8 @@ impl Threadbear {
             return;
         };
         cx.notify();
-        if signed_in || adding.dir.join(TOKEN_FILE).exists() {
+        let home = threadbear_client::config::RunnerConfig::from_env().home;
+        if signed_in || may_have_year_token(&adding.dir, &home) {
             return;
         }
         let json = match std::fs::read_to_string(adding.dir.join(".claude.json")) {

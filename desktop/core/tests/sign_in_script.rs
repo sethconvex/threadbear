@@ -2,7 +2,7 @@
 // SignInTests run it: the login's name comes out as the words, with nothing
 // in it run. Here rather than beside the code, as core/src is scanned for
 // anything that starts a program (open_gate_source.rs).
-use threadbear_core::sign_in::{script, SignInAccount};
+use threadbear_core::sign_in::{may_have_year_token, script, SignInAccount};
 
 #[cfg(unix)]
 #[test]
@@ -37,4 +37,32 @@ fn zsh_prints_the_name_as_data() {
     );
     assert!(printed.contains("$HOME second line"), "{printed}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_the_helper_made_is_found_for_its_login_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("tb-year-token-{}", std::process::id()));
+    let (one, two) = (dir.join("accounts/claude-2"), dir.join("accounts/claude-3"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    assert!(!may_have_year_token(&one, &dir));
+
+    let cli = dir.join("claude");
+    let token = format!("sk-ant-oat01-{}", "a".repeat(48));
+    std::fs::write(&cli, format!("#!/bin/sh\necho {token}\n")).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let made = std::process::Command::new("python3")
+        .args(["-I", "-c", include_str!("../src/claude_token.py")])
+        .args([&cli, &one, &dir.join("secrets")])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    assert!(may_have_year_token(&one, &dir));
+    assert!(!may_have_year_token(&two, &dir));
+    assert!(may_have_year_token(&dir.join("gone"), &dir));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
