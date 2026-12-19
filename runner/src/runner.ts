@@ -300,6 +300,7 @@ export type UsageSink = {
   sharedSpendRetryAt?(accountId: string): number | undefined;
   // Whether that block is a Claude spend limit's (UsageStore.spendLimitHeld).
   spendLimitHeld?(accountId: string): boolean;
+  endSpendLimit?(accountId: string): void;
   // Fired when what it knows changes enough to tell clients (UsageStore's
   // onChange). The runner then sends accounts.updated through its throttle.
   onChange?(fn: (accountIds: string[]) => void): () => void;
@@ -4763,6 +4764,7 @@ export class Runner {
     // the one the turn ran on, which a move mid-turn has taken off rec. Not
     // after a command the runner answered itself (/status), which ran nothing.
     if (!turn.local) this.limitRecheck?.afterTurn(rt.sessionAccountId ?? rec.accountId);
+    if (r.outcome === 'completed' && !turn.local) this.usage?.endSpendLimit?.(rt.sessionAccountId ?? rec.accountId);
     let turnCost: number | undefined;
     if (r.totalCostUsd !== undefined) {
       // total_cost_usd is a running total for the native session (resume

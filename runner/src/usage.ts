@@ -447,6 +447,18 @@ export class UsageStore {
     return !!this.live.get(accountId)?.spendLimit && this.blockedUntil(accountId) !== undefined;
   }
 
+  // A turn finished on the login, so the cap let it through: its hold is
+  // over. Readings don't do this (record), as they can't see the cap.
+  endSpendLimit(accountId: string): void {
+    const live = this.live.get(accountId);
+    if (!live?.spendLimit) return;
+    delete live.spendLimit;
+    delete live.blocked;
+    delete live.blockedUntil;
+    this.persist();
+    this.changed(false, [accountId], []);
+  }
+
   usageFor(account: KnownAccount): AccountUsage | undefined {
     this.known.set(account.id, { id: account.id, provider: account.provider, configDir: account.configDir, ...(account.email ? { email: account.email } : {}) });
     const usage = this.compute(account);

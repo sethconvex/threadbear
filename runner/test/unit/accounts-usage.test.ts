@@ -756,6 +756,21 @@ test("a spend limit's hold outlasts readings that say allowed or name a sooner e
   assert.equal(again.usageFor(accounts.three)?.notice, undefined);
 });
 
+test('a finished turn ends the spend-limit hold, and no reading is needed', () => {
+  const { make, accounts, clock } = setup();
+  const store = make();
+  const id = accounts.three.id;
+  const MIN = 60_000;
+  const week: UsageWindow = { kind: 'weekly', title: 'Weekly', remainingPercent: 72, resetsAt: new Date(clock.now() + 7 * 86400000).toISOString() };
+  store.record(id, { windows: [week], blocked: true, spendLimit: true, blockedUntil: clock.now() + 60 * MIN });
+  assert.equal(store.spendLimitHeld(id), true);
+  assert.equal(store.usageFor(accounts.three)?.blocked, true);
+  store.endSpendLimit(id);
+  assert.equal(store.spendLimitHeld(id), false);
+  assert.equal(store.usageFor(accounts.three)?.blocked, undefined);
+  assert.equal(store.usageFor(accounts.three)?.notice, undefined);
+});
+
 test("another machine's spend-limit block shows as one here, not as a window's reset", () => {
   const { make, accounts, clock } = setup();
   const store = make();
