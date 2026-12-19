@@ -2129,10 +2129,16 @@ into the same turn after the first, as they would have without it. A thread
 that's still warm, a shorter one, a slash command and Codex threads are
 left alone.
 
-To add another login, such as a second Claude subscription, give it a
-folder of its own under `accounts` in Threadbear's data folder, named
-`claude-1` (then `claude-2` and so on, or `codex-1` for Codex), and sign in
-there in Terminal:
+To add another Claude account, such as a second subscription, open Usage
+and click **Add a Claude account** at the bottom of the Claude card. It
+opens Terminal to sign in, then makes a token so the login lasts a year.
+The row waits until you've signed in, and the account then shows in the
+card and the account menu. Cancel stops waiting and takes the unfinished
+login away; so does 15 minutes without a sign-in.
+
+To add a Codex login, or a Claude one by hand, give it a folder of its own
+under `accounts` in Threadbear's data folder, named `codex-1` or `claude-1`
+(then `claude-2` and so on), and sign in there in Terminal:
 
 ```
 CLAUDE_CONFIG_DIR=~/Library/Application\ Support/Threadbear/accounts/claude-1 claude

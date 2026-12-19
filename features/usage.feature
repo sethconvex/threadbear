@@ -239,6 +239,21 @@ Feature: The Usage panel and its honey pot
     And confetti was thrown from "claude-3"'s Usage row
     And the honey pot has no dot
 
+  # Seth, 19 Dec 2026: "it's not obvious how to add an account". Only the
+  # first run's setup cards offered it.
+  @usage.sign-in
+  Scenario: The Claude card adds another account, waits for its sign-in, and can be cancelled
+    When I click the honey pot in the activity bar
+    Then the "Claude" card offers to add an account
+    When I add a Claude account in Usage
+    Then Usage is waiting for the new account's sign-in
+    And Terminal was opened to sign in to "claude-5"
+    When the runner lists "claude-5" as signed out
+    Then the "Claude" card has no row for "claude-5"
+    And the honey pot has no dot
+    When I cancel adding the account
+    Then the "Claude" card offers to add an account
+
   # claude-main's cancelled Max ran out on 16 Nov 2026 while its row still
   # offered Sign in… and a weekly reset. The frozen Swift app has none of it.
   @usage.sign-in

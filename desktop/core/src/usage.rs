@@ -2989,6 +2989,19 @@ pub struct Card {
     pub sections: Vec<CardSection>,
 }
 
+pub fn add_account_card(cards: &[Card]) -> Option<&str> {
+    let has_claude = |c: &&Card| {
+        c.sections
+            .iter()
+            .any(|s| s.logins.iter().any(|l| l.provider == "claude"))
+    };
+    cards
+        .iter()
+        .find(|c| c.id == "claude")
+        .or_else(|| cards.iter().find(has_claude))
+        .map(|c| c.id.as_str())
+}
+
 fn spent_today<Tz: TimeZone>(
     stats: Option<&Stats>,
     ids: &[&str],
@@ -4502,6 +4515,28 @@ mod tests {
     }
 
     // ---- Ported from the Swift app's UsageGroupsTests and AccountUsageTests ----
+
+    #[test]
+    fn one_card_offers_another_claude_account() {
+        let accounts = [
+            login("c1", "claude", Some(90.), 80., false, None),
+            login("x1", "codex", None, 70., false, None),
+        ];
+        let offered = |pools: &[Pool]| {
+            let cards = cards(pools, &accounts, None, true, 0, &chrono::Utc);
+            add_account_card(&cards).map(str::to_owned)
+        };
+        let codex = pool("codex", "Codex", &["x1"]);
+        let mine = pool("mine", "Mine", &["x1", "c1"]);
+        let claude = pool("claude", "Claude", &["c1"]);
+        assert_eq!(
+            offered(&[mine.clone(), claude]).as_deref(),
+            Some("claude"),
+            "the built-in pool, wherever it is"
+        );
+        assert_eq!(offered(&[codex, mine]).as_deref(), Some("mine"));
+        assert_eq!(add_account_card(&[]), None);
+    }
 
     #[test]
     fn groups_by_pool_then_provider_in_the_pools_order() {
