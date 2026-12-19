@@ -2397,7 +2397,11 @@ export const appendMessages = mutation({
       // The owner's own message at a seq is the real one: one something else
       // put there first (the old shared key, at a seq the thread hadn't
       // reached) is written over when the runner sends it again.
-      else if (caller.owner && (existing.text !== m.text || existing.role !== m.role)) await ctx.db.replace(existing._id, { ...m, ...(m.pagedAt ?? existing.pagedAt ? { pagedAt: m.pagedAt ?? existing.pagedAt } : {}) });
+      else if (caller.owner && (existing.text !== m.text || existing.role !== m.role || (holdsPlaceholder(existing) && !holdsPlaceholder(m)))) {
+        if (holdsPlaceholder(m) && !holdsPlaceholder(existing)) continue;
+        const buttons = keepPresses(existing.buttons, m.buttons);
+        await ctx.db.replace(existing._id, { ...m, ...(buttons ? { buttons } : {}), ...(m.pagedAt ?? existing.pagedAt ? { pagedAt: m.pagedAt ?? existing.pagedAt } : {}) });
+      }
       else {
         // A row sent again for its buttons (API 59: one was pressed) changes
         // only them, so what woke the turn and an old phone's paged mark stay.
@@ -2613,6 +2617,8 @@ export const recountMessageBytes = internalMutation({
 // A press is final: a slower, older send of the row (one queued before the
 // press) mustn't turn a pressed button back into one that can be pressed
 // (Codex's review, 7 Nov 2026).
+const holdsPlaceholder = (row: object): boolean => JSON.stringify(row).includes(HELD_BACK);
+
 function keepPresses<B extends { id: string; pressedThreadId?: string; failed?: string }>(old: B[] | undefined, next: B[] | undefined): B[] | undefined {
   if (!old?.length || !next) return next;
   return next.map((b) => {
@@ -5569,6 +5575,29 @@ export const scrubStoredBatch = mutation({
       if (table === 'projects') await syncHead(ctx, next as any);
     }
     return { scanned: page.page.length, changed, cursor: page.continueCursor, done: page.isDone, rulesVersion: SCRUB_RULES_VERSION };
+  },
+});
+
+// Messages go a thread at a time, as reading them all costs the whole table's I/O.
+const HELD_PAGE_ROWS = 500;
+export const heldBackRows = query({
+  args: {
+    key: v.string(),
+    table: v.union(v.literal('messages'), v.literal('threads'), v.literal('threadIndex'), v.literal('projects'), v.literal('projectNotes'), v.literal('schedules'), v.literal('replyImages')),
+    threadId: v.optional(v.string()),
+    cursor: v.union(v.string(), v.null()),
+  },
+  returns: v.object({ rows: v.array(v.object({ id: v.string(), seq: v.optional(v.number()) })), cursor: v.string(), done: v.boolean() }),
+  handler: async (ctx, { key, table, threadId, cursor }) => {
+    await runnerAuth(ctx, key, 'heldBackRows');
+    const opts = { numItems: HELD_PAGE_ROWS, cursor, maximumBytesRead: SCRUB_PAGE_BYTES };
+    const page = table === 'messages' ? await ctx.db.query('messages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId ?? '')).paginate(opts) : await ctx.db.query(table).paginate(opts);
+    const held = (page.page as { _id: string; threadId?: string; projectId?: string; scheduleId?: string; seq?: number }[]).filter(holdsPlaceholder);
+    return {
+      rows: held.map((r) => ({ id: r.threadId ?? r.projectId ?? r.scheduleId ?? r._id, ...(r.seq !== undefined ? { seq: r.seq } : {}) })),
+      cursor: page.continueCursor,
+      done: page.isDone,
+    };
   },
 });
 

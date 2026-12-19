@@ -175,6 +175,7 @@ export const ACCESS: Record<string, Access> = {
   artifactAccessRequests: 'owner',
   artifactVisibilityOf: 'owner',
   artifactsList: 'owner',
+  heldBackRows: 'owner',
   artifactPreview: 'owner',
   resolveArtifactAccessRequest: 'owner',
   upsertThreads: 'own',

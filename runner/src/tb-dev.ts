@@ -15,11 +15,23 @@ import { ErrorCode, type Account, type ImageRef, type PersistedEvent, type Runne
 import { providerName } from './providers.ts';
 import { pushFailingText } from './push-failing.ts';
 import type { RestartResult, RunnerStatus } from './restart.ts';
+import type { HeldBackReport } from './sync.ts';
 import type { UpstreamStatus } from './upstream.ts';
 import { forTerminal } from './terminal-text.ts';
 import { localOnly } from './convex-admin.ts';
 import type { ProfileLine, ProfileResult } from './self-profile.ts';
 import { buildCheckup, checkupOff, postDraft, saveDraft, skipped } from './checkup.ts';
+
+function formatHeldBack(r: HeldBackReport, sent: boolean): string {
+  const lines = [
+    `${sent ? 'Sent again' : 'Would send again'}: ${plural(r.messages, 'message', 'messages')} in ${plural(r.threads.length, 'thread', 'threads')}, ${plural(r.threadRows, 'thread row', 'thread rows')}, ${plural(r.projects, 'project', 'projects')}, ${plural(r.pictures, 'picture', 'pictures')}.`,
+    ...r.threads.map((t) => `  ${t.id.slice(0, 8)}  ${t.messages}`),
+  ];
+  if (r.quotes) lines.push(`${plural(r.quotes, 'message says', 'messages say')} the placeholder in its own words, so it stays.`);
+  if (r.missing) lines.push(`${plural(r.missing, 'row', 'rows')} couldn't be sent: the original isn't on this runner, or the backend had no room.`);
+  if (r.schedules.length) lines.push(`Schedules whose text may be lost: ${r.schedules.join(', ')}.`);
+  return `${lines.join('\n')}\n`;
+}
 
 export const DEV_HELP = `Working on Threadbear itself:
   tb status [--json]              the runner: version, live CLIs, busy threads, a pending restart
@@ -31,6 +43,10 @@ export const DEV_HELP = `Working on Threadbear itself:
   tb updates publish [--json]     Mike's runner: tags and signs today's release now, asking for
                                   Touch ID at once (the newest commit green on every check);
                                   renews the weekly signing key first if it's due
+  tb held-back --since <time> [--send] [--json]
+                                  how many messages, thread titles and the like are stored in
+                                  Convex as "[held back: the secret check failed]", in threads
+                                  active since then; --send sends their real text again
   tb checkup [--text "note"] [--post | --skip] [--json]
                                   in someone else's copy, after bringing in a release: drafts
                                   the check-up for Mike (docs/bringing-in-updates.md, 7);
@@ -111,6 +127,18 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
       }
       if (f.json) return printJson(s);
       process.stdout.write(formatStatus(s, await listAll(client), Date.now(), env.THREADBEAR_THREAD_ID));
+      return 0;
+    }
+    case 'held-back': {
+      const since = Date.parse(String(f.since ?? ''));
+      if (Number.isNaN(since)) {
+        console.error('Usage: tb held-back --since <time> [--send] [--json]');
+        return 2;
+      }
+      const send = Boolean(f.send);
+      const r = await client.call<HeldBackReport>('sync.resendHeldBack', { since: new Date(since).toISOString(), apply: send });
+      if (f.json) return printJson(r);
+      process.stdout.write(formatHeldBack(r, send));
       return 0;
     }
     case 'updates': {

@@ -54,6 +54,7 @@ import { paths, readRunnerJson, writeRunnerJson } from './config.ts';
 import { unplacedPictures } from './pictures.ts';
 import { listFolderFor } from './files.ts';
 import { Scrubber, type ScrubStatus } from './scrub.ts';
+import { HELD_BACK } from './redaction.ts';
 import { scrubEveryString } from './redaction.ts';
 import { withholdReason } from './withhold.ts';
 import { BodyCollector, prepareBody, type BodyDoc, type RawBody } from './full-sync.ts';
@@ -198,7 +199,7 @@ const ARTIFACT_PREVIEW_API_VERSION = 140;
 const SPEND_LIMIT_API_VERSION = 139;
 // API 141: task capture, membership and activity history.
 // API 142: where each answer on an ask is already built (optionBuilt).
-export const BACKEND_API_VERSION = 142;
+export const BACKEND_API_VERSION = 143;
 export const TASK_WORKSPACE_API_VERSION = 141;
 export const ARTIFACT_LIST_API_VERSION = 137;
 const HELD_CREATE_API_VERSION = 135;
@@ -361,6 +362,10 @@ export const OPTION_NOTES_API_VERSION = 61;
 // already built), so the relay's card and the phone mark it Ready; an older
 // backend's validator doesn't know the field, so it gets the asks without.
 export const OPTION_BUILT_API_VERSION = 142;
+const HELD_BACK_ROWS_API_VERSION = 143;
+export type HeldBackReport = { threads: { id: string; messages: number }[]; messages: number; quotes: number; missing: number; threadRows: number; projects: number; pictures: number; schedules: string[] };
+// A check that failed this recently is taken to be failing still.
+const CHECK_FAILED_RECENTLY_MS = 10 * 60_000;
 // From this backend version a project's picture goes up to file storage
 // (sync:iconUploadUrl, sync:setProjectIcon); an older backend gets the
 // project without it and the phone shows its symbol or first letter.
@@ -2147,6 +2152,7 @@ export class ConvexSync {
   // opaque src and whose file is read from inside its review's folder.
   private pendingReplyImages: (ReplyImage & { threadId: string; read?: string; within?: string; media?: true })[] = [];
   private replyUp = new Map<string, Set<string>>();
+  private resending = false;
   private flushTimer?: TimerHandle;
   private heartbeatTimer?: TimerHandle;
   private stats?: RunnerStats;
@@ -2618,6 +2624,89 @@ export class ConvexSync {
     if (!this.backendHeard || (this.backendApiVersion ?? 0) < ARTIFACT_LIST_API_VERSION) return undefined;
     const rows = (await this.backend('query', 'sync:artifactsList', { key })) as HostedPage[];
     return rows.map((row) => ({ ...row, url: this.rewriteArtifactUrl(row.url) ?? row.url }));
+  }
+
+  private async heldRows(table: string, threadId?: string): Promise<{ id: string; seq?: number }[]> {
+    const rows: { id: string; seq?: number }[] = [];
+    for (let cursor: string | null = null; ; ) {
+      const r = (await this.backend('query', 'sync:heldBackRows', { key: this.deps.key, table, ...(threadId ? { threadId } : {}), cursor })) as { rows: { id: string; seq?: number }[]; cursor: string; done: boolean };
+      rows.push(...r.rows);
+      if (r.done) return rows;
+      cursor = r.cursor;
+    }
+  }
+
+  async resendHeldBack(p: { since: string; apply: boolean }): Promise<HeldBackReport> {
+    const since = Date.parse(p.since);
+    if (Number.isNaN(since)) throw new Error('since must be an ISO time.');
+    if (this.off || !this.deps.key || !this.ownerKey()) throw new Error("Only the main Mac's runner, connected to Convex, can do this.");
+    if ((this.backendApiVersion ?? 0) < HELD_BACK_ROWS_API_VERSION) throw new Error("The Convex backend is older than this runner. It deploys with the runner's next update; try again in a few minutes.");
+    if (this.resending) throw new Error('Already sending them again.');
+    const started = this.deps.clock.now();
+    const failing = () => this.scrubber.failedSince(started - CHECK_FAILED_RECENTLY_MS);
+    const refuse = () => {
+      if (failing()) throw new Error('The secret check has failed in the last 10 minutes, so this would hold text back again. Nothing more was sent.');
+    };
+    refuse();
+    this.resending = true;
+    try {
+      await this.scrubber.known.settled();
+      const out: HeldBackReport = { threads: [], messages: 0, quotes: 0, missing: 0, threadRows: 0, projects: 0, pictures: 0, schedules: [] };
+      for (const t of this.deps.runner.list(ALL)) {
+        if (Date.parse(t.lastActivityAt) < since || this.rowBehind(t.id)) continue;
+        const held = new Set((await this.heldRows('messages', t.id)).map((r) => r.seq));
+        if (!held.size) continue;
+        // Read again here: the thread may have moved on during the query.
+        const docs = (this.messagesAfter(this.getThread(t.id), 0, true) ?? []).filter((m) => held.has(m.seq));
+        refuse();
+        out.missing += held.size - docs.length;
+        if (p.apply && docs.length) {
+          const left = await this.appendMessages(docs);
+          refuse();
+          if (left.size) {
+            out.missing += docs.length;
+            continue;
+          }
+        }
+        // The check just passed on these, so one still holding it says it.
+        const real = docs.filter((m) => !m.text.includes(HELD_BACK)).length;
+        out.quotes += docs.length - real;
+        out.messages += real;
+        if (real) out.threads.push({ id: t.id, messages: real });
+      }
+      const rows = new Set([...(await this.heldRows('threads')), ...(await this.heldRows('threadIndex'))].map((r) => r.id));
+      for (const id of rows) {
+        let t: ThreadSummary;
+        try {
+          t = this.getThread(id);
+        } catch {
+          out.missing++;
+          continue;
+        }
+        out.threadRows++;
+        if (!p.apply) continue;
+        this.sent.delete(id);
+        this.lastWrite.delete(id);
+        this.mark(t, true);
+      }
+      out.projects = new Set([...(await this.heldRows('projects')), ...(await this.heldRows('projectNotes'))].map((r) => r.id)).size;
+      if (out.projects && p.apply) {
+        this.projectsSent = undefined;
+        this.lists.projects ??= this.deps.runner.listProjects?.();
+        this.dirtyLists.add('projects');
+      }
+      const pictures = await this.heldRows('replyImages');
+      out.pictures = pictures.length;
+      if (p.apply) for (const { id } of pictures) {
+        this.replyUp.delete(id);
+        this.replyDue.add(id);
+      }
+      out.schedules = (await this.heldRows('schedules')).map((r) => r.id);
+      if (p.apply) this.scheduleFlush();
+      return out;
+    } finally {
+      this.resending = false;
+    }
   }
 
   // The app names the page. Only the owner's backend supplies a download address.

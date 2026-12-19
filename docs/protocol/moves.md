@@ -604,7 +604,10 @@ the mirror back as state. The Mac app doesn't use it.
   that decide what's changed are of the row before scrubbing, so a rule changing
   writes nothing by itself, and the runner's own copy never changes. A message
   or tool line is also scrubbed before it's cut short. A string whose check throws
-  goes up as `HELD_BACK`, and `sync.scrub.failed` counts them. While the runner
+  goes up as `HELD_BACK`, and `sync.scrub.failed` counts them. `sync.resendHeldBack`
+  `{ since, apply }` (`tb held-back`) finds the rows that hold it, in threads active since
+  then, and with `apply` sends them again from the runner's own copy; it refuses if a
+  check failed in the last 10 minutes. While the runner
   is still reading `.env` files, mutations other than the heartbeat wait, for up
   to a minute, then fail so the flush tries again; a folder that doesn't answer
   in 5 seconds is left for the next look and counted in `foldersUnread`. Backend API 47

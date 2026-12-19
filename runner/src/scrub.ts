@@ -21,8 +21,10 @@ export type ScrubStatus = {
 export class Scrubber {
   readonly known: KnownValues;
   private log?: Logger;
+  private now: () => number;
   private changed = 0;
   private failed = 0;
+  private failedAt = -Infinity;
   private lastFailure?: string;
   private lastLogged?: string;
   private stage = '';
@@ -31,6 +33,7 @@ export class Scrubber {
   // else it's told, for a sync with no scrubber of its own, which is a test's.
   constructor(opts: { secretsDir?: string; env?: NodeJS.ProcessEnv; home?: string; log?: Logger; now?: () => number; folders?: boolean } = {}) {
     this.log = opts.log;
+    this.now = opts.now ?? Date.now;
     this.known = new KnownValues({
       secretsDir: opts.secretsDir,
       env: opts.env,
@@ -73,6 +76,7 @@ export class Scrubber {
 
   private noteFailure(e: unknown): void {
     this.failed++;
+    this.failedAt = this.now();
     // Fixed words only: an error's message can quote what it was looking at.
     const message = String((e as Error)?.message ?? '');
     const why = /stack/i.test(message.slice(-40)) ? 'stack overflow' : /too large$/i.test(message) ? 'too large' : 'other';
@@ -81,6 +85,10 @@ export class Scrubber {
       this.lastLogged = this.lastFailure;
       this.log?.warn('secret check failed: held that text back from Convex', { error: this.lastFailure });
     }
+  }
+
+  failedSince(ms: number): boolean {
+    return this.failedAt >= ms;
   }
 
   status(): ScrubStatus {
