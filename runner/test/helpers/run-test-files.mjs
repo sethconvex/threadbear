@@ -16,7 +16,7 @@
 // check's records folder), and the next run starts the longest first,
 // files with no time yet before them all. The order changes nothing else:
 // each file still runs in a process of its own. And on a machine with 12
-// cores or more it runs more files at once than node would
+// cores or more that isn't a Mac it runs more files at once than node would
 // (defaultConcurrency, below).
 //
 // Options, spelt as node's own (only these):
@@ -138,13 +138,15 @@ order.sort((a, b) => b[1] - a[1] || b[2] - a[2] || a[3] - b[3]);
 // not working: the cloud box's 16 ran at a load of 9 with node's 15, and
 // with 24 the whole run took 138 s rather than 200, with nothing failing
 // that hadn't (24 Nov 2026). A machine with fewer is left as it was:
-// Tinker Desk's 8 also run other threads' builds. THREADBEAR_TEST_CONCURRENCY
-// sets it, as for scripts/test-windows.mjs.
+// Tinker Desk's 8 also run other threads' builds. A Mac gets half its cores,
+// as it's usually running threads too. THREADBEAR_TEST_CONCURRENCY sets it,
+// as for scripts/test-windows.mjs.
 function defaultConcurrency() {
   const asked = Number(process.env.THREADBEAR_TEST_CONCURRENCY);
   if (Number.isInteger(asked) && asked > 0) return asked;
   const cores = os.availableParallelism();
-  return cores >= 12 ? Math.floor(cores * 1.5) : Math.max(cores - 1, 1);
+  if (cores < 12) return Math.max(cores - 1, 1);
+  return process.platform === 'darwin' ? Math.floor(cores / 2) : Math.floor(cores * 1.5);
 }
 
 // Every reporter loaded before the run starts, and all of them attached at

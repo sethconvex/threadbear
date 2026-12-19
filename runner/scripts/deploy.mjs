@@ -13,7 +13,7 @@ import { pointCurrent, readCurrentLink, readState, releaseExists, runnerJsonBrok
 import { connectRpc } from './rpc-client.mjs';
 import { git, gitResult, refuseSubstitutes, snapshotCommit, snapshotDigest, RELEASE_PATHS } from './deploy-git.mjs';
 import { endTask, restartCommandText, schtasks, taskArgs, taskExists, taskName } from './windows-task.mjs';
-import { ChecksUnavailable, Fail, SLEPT_EXIT, SleptThrough, UNAVAILABLE_EXIT, checkHostsFrom, checkSlept, nodeBeforeLaunch, packagesInstalled, remoteChecks, sleepCount, smokeHello, smokeTimedOut, step, unitTests } from './deploy-steps.mjs';
+import { ChecksUnavailable, Fail, SLEPT_EXIT, SleptThrough, UNAVAILABLE_EXIT, checkHostsFrom, checkSlept, localChecks, nodeBeforeLaunch, packagesInstalled, remoteChecks, sleepCount, smokeHello, smokeTimedOut, step, unitTests } from './deploy-steps.mjs';
 // THREADBARE_* was the old name for these variables (config.ts, adoptOldNames).
 for (const [k, v] of Object.entries(process.env)) {
   const name = k.startsWith('THREADBARE_') ? 'THREADBEAR_' + k.slice(11) : undefined;
@@ -790,6 +790,7 @@ function deployBackend(c, g, v) {
 function checks(c, g) {
   const opts = { cwd: c.runnerDir, env: cleanEnv() };
   if (remoteChecks(checkHostsFrom(readJson(path.join(c.home, 'runner.json'))), g.root, opts)) return;
+  if (g.prefix === 'runner/' && localChecks(g.root, c.home, opts)) return;
   if (!packagesInstalled(c.runnerDir)) step('Installing the checkout\'s packages', c.npm, ['ci', '--no-audit', '--no-fund'], opts);
   // The repo root's too, when the runner sits in a repo that has them: the
   // backend tests load convex/server and the state machines library from

@@ -207,6 +207,14 @@ test("a test file's key follows its imports and the files it names, and the test
     fs.cpSync(root, copy, { recursive: true });
     assert.deepEqual([...testKeys(copy, treeOf(copy), files)], [...before]);
     fs.rmSync(copy, { recursive: true, force: true });
+    for (const dir of ['', 'runner/']) {
+      const was = keys();
+      const npmWas = stepKey(treeOf(root), 'runner typecheck', ['npm', 'run', 'typecheck'], { root });
+      put(`${dir}node_modules/.package-lock.json`, '{"packages":{"node_modules/x":{"version":"1.0.0"}}}');
+      const now = keys();
+      assert.deepEqual(files.filter((f) => now.get(f) !== was.get(f)), files, `other packages installed in ${dir || '.'}, same lock file`);
+      assert.notEqual(stepKey(treeOf(root), 'runner typecheck', ['npm', 'run', 'typecheck'], { root }), npmWas);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
