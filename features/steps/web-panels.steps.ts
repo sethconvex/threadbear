@@ -113,8 +113,8 @@ When("I right-click the panel's tab bar", async function (this: ThreadbearWorld)
   await this.app.do({ cmd: 'click-at', x: x + 30, y: y - 14, right: true });
 });
 
-Then("the panel's page is out of sight under the menu", async function (this: ThreadbearWorld) {
-  await this.until('the page hidden under the menu', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
+Then("the panel's page is out of sight under the menu/card", async function (this: ThreadbearWorld) {
+  await this.until('the page hidden under what covers it', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
 });
 
 Then('the panel shows the page {string} without loading it again', async function (this: ThreadbearWorld, title: string) {
