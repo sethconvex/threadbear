@@ -1371,11 +1371,13 @@ The View menu has the rest: Show or Hide Threads (⌃⌘S) for the list,
 Collapse or Expand Threads (⌘/), which folds the list away while the bar
 of icons on the left stays, gives its room to the thread, and brings it
 back at the same width (clicking Threads, Scheduled, Projects or
-Librarian in that bar brings it back too),
+Librarian in that bar brings it back too, and clicking Threads while the
+list is open folds it away),
 Show or Hide Sidebar Panels (⇧⌘B), which closes
 whichever of Updates, Usage or Setup are open and
 keeps the list, then brings the same ones back,
-Show or Hide Panels (⌥⌘P) for the panels beside the thread, Show or Hide
+Show or Hide Panels (⌥⌘P) for the panels beside the thread, pull requests
+and files you've moved elsewhere in the window included, Show or Hide
 Terminal (⌘J), and Reset Panel Layout, which puts everything back how it
 started. Threadbear remembers your layout between launches.
 
@@ -1560,7 +1562,8 @@ files out of Highlights into other apps.
 A GitHub pull request link clicked in a reply (a project coordinator's too),
 or a row under Pull requests in Highlights, opens as a panel beside Highlights instead of your
 browser, as does Open in Panel in its right-click menu (⌘-click still goes to
-the browser). In the desktop app only, and it needs the `gh` command line
+the browser). To send them all to your browser, turn off Settings > General >
+Panels > Open pull requests in the pane. In the desktop app only, and it needs the `gh` command line
 tool installed and signed in (`gh auth login`); it acts on GitHub as
 whoever that is. A PR link in a reply has GitHub's pull request mark before
 it: green while it's open, grey as a draft, purple once merged and red if

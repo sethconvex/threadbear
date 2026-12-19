@@ -887,6 +887,24 @@ impl Threadbear {
             .collect()
     }
 
+    fn hideable_panes(&self, cx: &App) -> Vec<String> {
+        let tracked = self.open_panes(cx);
+        let layout = self.dock.read(cx).layout();
+        layout
+            .panels()
+            .into_iter()
+            .filter(|p| {
+                tracked.contains(p) || (Self::is_content_panel(p) && !layout.is_floating(p))
+            })
+            .collect()
+    }
+
+    fn is_content_panel(panel: &str) -> bool {
+        threadbear_core::pull_requests::panel_url(panel).is_some()
+            || threadbear_core::highlights::is_preview_panel(panel)
+            || crate::review_window::review_panel_thread(panel).is_some()
+    }
+
     /// Shows a section's panel, beside another pane section if one's open,
     /// else down the right of the window (`showPane`).
     pub(crate) fn show_pane(&mut self, panel: &str, cx: &mut Context<Self>) {
@@ -1007,34 +1025,26 @@ impl Threadbear {
     /// `panelsShown.toggle()`: the pane sections go away, remembered, and
     /// come back as they were (Highlights if none were open).
     fn toggle_panels(&mut self, cx: &mut Context<Self>) {
-        let open = self.open_panes(cx);
+        let open = self.hideable_panes(cx);
         if open.is_empty() {
             let panes = if self.hidden_panes.is_empty() {
                 vec![HIGHLIGHTS.to_string()]
             } else {
                 std::mem::take(&mut self.hidden_panes)
             };
-            let hidden_tabs = std::mem::take(&mut self.thread_panels.hidden_thread_tabs);
+            self.thread_panels.hidden_thread_tabs.clear();
             for panel in &panes {
-                if hidden_tabs.contains(panel) {
-                    if let Some(url) = threadbear_core::pull_requests::panel_url(panel) {
-                        self.open_pr_panel(url, None, cx);
-                        continue;
-                    }
-                    if threadbear_core::highlights::file_panel_path(panel).is_some() {
-                        self.reopen_file_panel(panel, cx);
-                        continue;
-                    }
-                    if threadbear_core::highlights::folder_panel_path(panel).is_some() {
-                        self.reopen_folder_panel(panel, cx);
-                        continue;
-                    }
-                    if crate::review_window::review_panel_thread(panel).is_some() {
-                        self.reopen_review_panel(panel, cx);
-                        continue;
-                    }
+                if let Some(url) = threadbear_core::pull_requests::panel_url(panel) {
+                    self.open_pr_panel(url, None, cx);
+                } else if threadbear_core::highlights::file_panel_path(panel).is_some() {
+                    self.reopen_file_panel(panel, cx);
+                } else if threadbear_core::highlights::folder_panel_path(panel).is_some() {
+                    self.reopen_folder_panel(panel, cx);
+                } else if crate::review_window::review_panel_thread(panel).is_some() {
+                    self.reopen_review_panel(panel, cx);
+                } else {
+                    self.show_pane(panel, cx);
                 }
-                self.show_pane(panel, cx);
             }
         } else {
             self.thread_panels.hidden_thread_tabs = open
@@ -2153,7 +2163,7 @@ impl Threadbear {
         let t = self.open_thread();
         let has_thread = t.is_some();
         let zoom_now = style::zoom_percent();
-        let panels_shown = !self.open_panes(cx).is_empty();
+        let panels_shown = !self.hideable_panes(cx).is_empty();
         let threads_showing = self.threads_showing(cx);
         let terminal_shown = self.is_panel_showing(TERMINAL, cx);
         let archived = t.is_some_and(|t| t.is_archived());
