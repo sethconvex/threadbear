@@ -76,15 +76,21 @@ function isTopic(rel: string): boolean {
   return rel.startsWith(`${RULE_TOPICS}/`);
 }
 
-// It tells agents how to add a rule, as they read it first. Still starting
-// "Written by Threadbear", so GENERATED reads a file with any earlier line as
-// written, and it's written again with this one rather than proposed.
+// It tells agents how to add or change a rule, as they read it first: an
+// agent that edits the file instead leaves a proposal with no card, for
+// Librarian alone. Still starting "Written by Threadbear", so GENERATED reads
+// a file with any earlier line as written, and it's written again with this
+// one rather than proposed.
 export function generatedLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add, change or remove a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
 }
-// The line before 1 Dec 2026: a file it wrote with it is still its own.
-function earlierLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+// The lines before: 1 Dec 2026's, and 18 Dec 2026's (when propose_rule could
+// only add). A file written with either is still its own.
+function earlierLines(rel: string): string[] {
+  return [
+    `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+    `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+  ];
 }
 
 export function renderRules(rel: string, body: string, line = generatedLine(rel)): string {
@@ -94,7 +100,7 @@ export function renderRules(rel: string, body: string, line = generatedLine(rel)
 
 // Whether `text` is `body` as this wrote it, with today's first line or an earlier one.
 function renderedFrom(rel: string, body: string, text: string): boolean {
-  return text === renderRules(rel, body) || text === renderRules(rel, body, earlierLine(rel));
+  return text === renderRules(rel, body) || earlierLines(rel).some((line) => text === renderRules(rel, body, line));
 }
 
 export function stripGenerated(rel: string, text: string): string {

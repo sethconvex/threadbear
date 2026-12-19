@@ -208,6 +208,12 @@ test('settings: experiments lists each with its switch, and update saves only kn
     assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
   }
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'a refused update changed nothing');
+  // A removed experiment's switch, from an app that still shows it, is taken and dropped.
+  s.methods['settings.update']({ experiments: { coordinators: true } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true });
+  // Its key left in runner.json is no error either, and lists nothing.
+  fs.writeFileSync(file, JSON.stringify({ experiments: { coordinators: true } }));
+  assert.ok(!s.svc.get().experiments.some((x) => x.id === 'coordinators'));
 });
 
 test('settings: keeping the Mac awake is on until turned off, and only a Mac shows it', () => {

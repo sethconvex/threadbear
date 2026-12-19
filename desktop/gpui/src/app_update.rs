@@ -622,6 +622,36 @@ fn app_active() -> bool {
     crate::thread::is_looking()
 }
 
+/// Voice Type hearing or pasting words (`rules::voice_type_busy`): its key
+/// held isn't input `idle_seconds` sees, and its paste goes to the copy of
+/// the app that was in front when the key went down. Its status file is in
+/// its data folder (`VOICE_TYPE_DATA_DIR`, else Application Support); with
+/// no Voice Type there's no file and nothing held.
+#[cfg(target_os = "macos")]
+fn voice_type_busy() -> bool {
+    let dir = std::env::var_os("VOICE_TYPE_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::installed::home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("Voice Type")
+        });
+    let Ok(status) = std::fs::read_to_string(dir.join("native-status.json")) else {
+        return false;
+    };
+    rules::voice_type_busy(&status, threadbear_core::chrono::Utc::now(), |pid| {
+        // SAFETY: signal 0 only asks whether the pid exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn voice_type_busy() -> bool {
+    false
+}
+
 /// Seconds since the last key, click, pointer move or scroll anywhere on the
 /// Mac (the hang watch's own question), which with the app in front is input
 /// to it. Covers every window of the app, Settings and the review window too.
@@ -1174,6 +1204,7 @@ impl Threadbear {
             || self.share_popover.is_some()
             || self.anything.is_some()
             || self.move_sheet.is_some()
+            || voice_type_busy()
     }
 
     /// What holds a restart, as the end of "It switches in once ...", for
@@ -1236,6 +1267,9 @@ impl Threadbear {
             || self.sidebar.section_drag.under_way()
         {
             return s("the drag or swipe ends");
+        }
+        if voice_type_busy() {
+            return s("Voice Type has pasted what you're saying");
         }
         if windows.other_window_input {
             return s("you've finished typing in the other window");

@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sealBytes } from './secrets.ts';
-import { TOKEN_FILE, readYearToken, rememberToken } from './year-token.ts';
+import { getYearTokenPath, TOKEN_FILE, readYearToken, rememberToken } from './year-token.ts';
 import { atomicWriteFileSync, renameWithRetry } from './fsutil.ts';
 import type { Account, Pool } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
@@ -245,8 +245,8 @@ function sameToken(a: string, b: string): boolean {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-function writeToken(dir: string, l: SharedLogin): void {
-  atomicWriteFileSync(path.join(dir, TOKEN_FILE), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
+function writeToken(dir: string, l: SharedLogin, staging = dir): void {
+  atomicWriteFileSync(getYearTokenPath(dir, staging), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
 }
 
 function writeMarker(dir: string, email: string, now: Date): void {
@@ -319,12 +319,17 @@ async function addLogin(layout: ShareLayout, l: SharedLogin, now: Date): Promise
     if (problem) throw new Error(`Couldn't make ${id}'s folder private: ${problem}`);
     // The marker first, so a folder that's here at all is one this made.
     writeMarker(temp, l.email, now);
-    writeToken(temp, l);
     atomicWriteFileSync(path.join(temp, '.claude.json'), claudeJsonFor(layout, l), 0o600);
     const said = linkShared(layout, temp);
     const final = path.join(layout.accountsDir, id);
     if (fs.existsSync(final)) throw new Error(`${id} appeared while it was being made; try again.`);
-    renameWithRetry(temp, final);
+    writeToken(final, l, temp);
+    try {
+      renameWithRetry(temp, final);
+    } catch (e) {
+      fs.rmSync(getYearTokenPath(final, temp), { force: true });
+      throw e;
+    }
     return { accountId: id, said };
   } catch (e) {
     fs.rmSync(path.join(temp, TOKEN_FILE), { force: true });
@@ -342,7 +347,9 @@ function removeLogin(layout: ShareLayout, id: string, dir: string, now: Date): v
   const aside = path.join(layout.accountsDir, REMOVED_DIR);
   fs.mkdirSync(aside, { recursive: true, mode: 0o700 });
   const to = path.join(aside, `${id}-${now.toISOString().replace(/[:.]/g, '-')}`);
+  const token = getYearTokenPath(dir);
   renameWithRetry(dir, to);
+  fs.rmSync(token, { force: true });
   dropTokenFiles(to);
 }
 
@@ -389,7 +396,11 @@ function clearRemoved(accountsDir: string): void {
   for (const name of listNames(aside)) {
     const dir = path.join(aside, name);
     // Only one this set aside: named for its login, with its marker.
-    if (/^claude-\d+-/.test(name) && realFolder(dir) && readMarker(dir)) dropTokenFiles(dir);
+    const id = /^(claude-\d+)-/.exec(name)?.[1];
+    if (id && realFolder(dir) && readMarker(dir)) {
+      fs.rmSync(getYearTokenPath(path.join(accountsDir, id), dir), { force: true });
+      dropTokenFiles(dir);
+    }
   }
 }
 
@@ -398,9 +409,11 @@ function clearRemoved(accountsDir: string): void {
 // being made now.
 function clearPartials(accountsDir: string): void {
   for (const name of listNames(accountsDir)) {
-    if (!/^\.claude-\d+\.partial-/.test(name)) continue;
+    const id = /^\.(claude-\d+)\.partial-/.exec(name)?.[1];
+    if (!id) continue;
     const dir = path.join(accountsDir, name);
     if (!realFolder(dir)) continue;
+    fs.rmSync(getYearTokenPath(path.join(accountsDir, id), dir), { force: true });
     dropTokenFiles(dir);
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -471,8 +484,9 @@ export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], fa
         // recipe) is this Mac's login already: taken on, so renewals and
         // the switch reach it. Any other was signed in here: left alone.
         const copied = same.find((a) => {
+          if (!ownFolderIn(a.configDir, layout.accountsDir)) return false;
           const theirs = readYearToken(a.configDir);
-          return theirs !== undefined && sameToken(theirs.token, l.token) && ownFolderIn(a.configDir, layout.accountsDir);
+          return theirs !== undefined && sameToken(theirs.token, l.token);
         });
         // On Windows the helper refuses a folder holding links (a copied
         // folder's skills junction, say): then it's left as it is, as one

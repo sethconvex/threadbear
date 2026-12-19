@@ -28,11 +28,13 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { findUp, isInside } from './patches.ts';
 import { SYMBOLS, fileHash, findIcons, storeIcon, storedIconOk } from './project-icons.ts';
 import { userLine } from './user-name.ts';
-import { DREAM_INDEX_SHOWN, DREAM_SYSTEM, dreamPrompt } from './dream-prompt.ts';
+import { MERGE_MIN_ENTRIES, MERGE_SYSTEM, PRUNE_SYSTEM, foldGroups, mergeEntries, mergePlan, mergePrompt, pruneCandidates, prunePicks, prunePrompt, pruneTopics } from './dream-merge.ts';
+import { DREAM_SYSTEM, applyDream, dreamPrompt, dreamScopeOf } from './dream-prompt.ts';
 import { trimEndOf, trimStartOf } from './linear-text.ts';
-import { instructionLikeMemory, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mergeIndexLines, normalizeVaultPath, threadTaint, withDreamerSource, type VaultDreamerStatus } from './memory-vault.ts';
+import { isTier1VaultPath, normalizeVaultPath, threadTaint, type VaultDreamerStatus } from './memory-vault.ts';
 import { listMemberships } from './task-activity.ts';
 import { TASK_READY_SYSTEM, getTaskSnapshot, mentionsCondition } from './task-ready.ts';
+import { PROOF_REPLY_CHARS, PROOF_SHOWN, PROOF_SYSTEM, buildProofPrompt, getProofSnapshot, getProofThreads, isAgentSubtask, parseProofVerdicts, type ProofItem } from './task-proof.ts';
 import { TASK_TEXT_MAX } from './project-task-limits.ts';
 import { TASK_TITLE_MAX, type ProjectTask, type ProjectTaskStore } from './project-tasks-store.ts';
 import { heldMode } from './runner/outside.ts';
@@ -75,7 +77,10 @@ export type LibrarianVault = {
   read(rel: string): string | undefined;
   listTopicFiles(scopePrefix: string): string[];
   // screen: what reads like an instruction to agents goes to memory-offers/ (memory-vault.ts).
-  applyInWorktree(updates: Record<string, string>, opts?: { author?: string; scrub?: (text: string) => string; screen?: boolean }): { ok: boolean; committed: boolean; results: { outcome: string; path: string }[] };
+  // priorFor: what the screen counts as approved already for a path, when it is more than the file itself.
+  applyInWorktree(updates: Record<string, string>, opts?: { author?: string; scrub?: (text: string) => string; screen?: boolean; priorFor?: (rel: string) => string | undefined }): { ok: boolean; committed: boolean; results: { outcome: string; path: string }[] };
+  // Every scope with an index, for the merge pass (dream-merge.ts). Without it there is none.
+  listScopes?(): string[];
   proposeRule(rel: string, content: string, opts?: { author?: string; scrub?: (text: string) => string; screen?: boolean }): { outcome: string; path: string };
   pruneTopic(rel: string, author?: string): boolean;
   repoFolder(cwd: string, home: string): string | undefined;
@@ -178,7 +183,7 @@ const STALE_SHOWN = 25;
 const STALE_THREADS = 12;
 
 // What the librarian needs of the project task store (project-tasks-store.ts).
-export type LibrarianTasks = Pick<ProjectTaskStore, 'on' | 'list' | 'create' | 'update'> & Partial<Pick<ProjectTaskStore,'workspace' | 'readyOn' | 'canSuggest' | 'markReady'>>;
+export type LibrarianTasks = Pick<ProjectTaskStore, 'on' | 'list' | 'create' | 'update'> & Partial<Pick<ProjectTaskStore,'workspace' | 'readyOn' | 'canSuggest' | 'markReady' | 'activity'>>;
 
 // A question's title cut to fit, at a word.
 function shortTitle(text: string): string {
@@ -216,17 +221,30 @@ export const KEYWORD_BATCH = 15;
 // every DREAM_SWEEP_MS, on the same small model and pool as Librarian looks.
 const DREAM_SWEEP_MS = 30 * 60_000;
 const DREAM_BATCH = 6;
+// A thread is read once it has been quiet this long, not every half hour
+// while it is being worked in: each read of a busy thread saw its latest few
+// messages again and wrote another note about the same thing.
+const DREAM_IDLE_MS = 60 * 60_000;
+// A thread that never goes quiet that long is read anyway once it has been
+// waiting this long, or one worked on all day would never reach memory.
+const DREAM_BUSY_MAX_MS = 6 * 60 * 60_000;
 const DREAM_DAYS = 7;
 const DREAM_SEEN_CAP = 500;
-const DREAM_MAX_WRITES = 6;
 const DREAM_MAX_PROPOSALS = 3;
-const DREAM_MAX_PRUNES = 4;
+
+// A scope's index gets a merge pass (dream-merge.ts) at most this often.
+const MERGE_EVERY_MS = 24 * 60 * 60_000;
 
 type DreamState = {
   lastRunAt?: string;
   lastSummary?: string;
   lastError?: string;
   seen?: Record<string, number>;
+  // Threads with something new that were still being worked in when last
+  // looked at, and since when (ms): DREAM_BUSY_MAX_MS.
+  busy?: Record<string, number>;
+  // When each scope's index last had a merge pass (ms).
+  merged?: Record<string, number>;
 };
 
 // Which reason wins when a thread is queued twice.
@@ -326,7 +344,7 @@ export class Librarian {
   // reviews, 1 Dec 2026).
   private wakeGen = new Map<string, number>();
   private wakeGens = 0;
-  private models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean };
+  private models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean; privateFolders?(): string[] };
   private clock: Clock;
   private log: Logger;
   private file: string;
@@ -392,10 +410,11 @@ export class Librarian {
   // ("<source> <receiver> <card seq>"), so each hears it once.
   private askNoted = new Set<string>();
   private dream: DreamState = {};
+  private mergeRun?: Promise<void>;
   private dreamTimer?: TimerHandle;
   private dreamRun?: Promise<void>;
 
-  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks; crossThread?: { on(): boolean } }) {
+  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean; privateFolders?(): string[] }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks; crossThread?: { on(): boolean } }) {
     this.host = deps.host;
     this.taskStore = deps.tasks;
     this.vault = deps.vault;
@@ -1701,7 +1720,10 @@ export class Librarian {
     let added = 0;
     let solved = 0;
     const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    const asked = !threadWaitsOnUser(rec) && a.questions && typeof a.questions === 'object' && !Array.isArray(a.questions) ? (a.questions as Record<string, unknown>) : {};
+    // With the Tasks page on, tasks aren't questions and the top level of
+    // the list is the user's: nothing is added here, and open questions from
+    // before still close (docs/protocol/task-workspace.md, "Who adds what").
+    const asked = !tasks.workspace?.() && !threadWaitsOnUser(rec) && a.questions && typeof a.questions === 'object' && !Array.isArray(a.questions) ? (a.questions as Record<string, unknown>) : {};
     for (const [pid, list] of Object.entries(asked)) {
       if (!member.has(pid) || !Array.isArray(list)) continue;
       const open = new Set(tasks.list({ projectId: pid }).filter((t) => t.type === 'question' && t.state !== 'done' && t.state !== 'dropped').map((t) => key(t.title)));
@@ -2077,15 +2099,24 @@ export class Librarian {
 
   // One project: the best picture in its folders, copied again when it's
   // a different file or the file has changed; with none, a symbol from the
-  // small model. Never another in place of one Mike or an agent chose, but
-  // their picture is copied again when its file changes.
+  // small model. Never another in place of one Mike chose, but his picture
+  // is copied again when its file changes. An agent's choice is the same
+  // until the repo gets a new icon of its own, which then takes over.
   private async keepIcon(projectId: string): Promise<void> {
-    const rec = this.projects.record(projectId);
+    let rec = this.projects.record(projectId);
     if (!rec) return;
-    if (rec.icon && rec.icon.by !== 'librarian') return this.followChosenIcon(rec);
     // The best picture that can be copied here, trying the next when one
     // can't (no converter for it, or it can't be made small).
-    const found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    let found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    if (rec.icon?.by === 'agent') {
+      if (!(await this.repoIconIsNew(rec, found))) return this.followChosenIcon(rec);
+      if (this.stopped || !this.projects.releaseAgentIcon(rec.id)) return;
+      this.log.info('librarian took a new repo icon over an agent\'s', { projectId: rec.id });
+      rec = this.projects.record(projectId);
+      if (!rec) return;
+      found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    }
+    if (rec.icon && rec.icon.by !== 'librarian') return this.followChosenIcon(rec);
     for (const candidate of found) {
       const hash = await fileHash(candidate.path);
       if (!hash) continue;
@@ -2123,6 +2154,27 @@ export class Librarian {
       // Its picture's folder went and there's no symbol yet: the app's letter.
       this.projects.chooseIcon(rec.id, {}, 'librarian').catch(() => {});
     }
+  }
+
+  // Whether the repo's best picture is new since the librarian first saw
+  // this agent's choice. The first look only notes what the repo had then,
+  // so a choice made over the repo's own picture stays. Its own file
+  // changing isn't new (followChosenIcon copies that again), and nor is
+  // the repo's picture going: that's noted, and one coming back is new.
+  private async repoIconIsNew(rec: ProjectRecord, found: { path: string }[]): Promise<boolean> {
+    let best = '';
+    for (const c of found) {
+      const hash = await fileHash(c.path);
+      if (!hash) continue;
+      best = c.path === rec.icon?.from ? '' : `${c.path}\0${hash}`;
+      break;
+    }
+    const seen = rec.icon?.repoBest;
+    if (seen === undefined || !best) {
+      this.projects.noteRepoBest(rec.id, best);
+      return false;
+    }
+    return best !== seen;
   }
 
   // A chosen picture whose file has changed since: copied again, so a
@@ -2249,17 +2301,40 @@ export class Librarian {
       const byProject = new Map<string, ProjectTask[]>();
       const tasks = store.list({ all: true });
       const parents = getOpenTaskAncestors(tasks);
+      // With Tasks on, an agent's subtask closes on proof its work is done,
+      // not on going stale (task-proof.ts): one with none sinks quietly.
+      const proven: { t: ProjectTask; threads: ThreadRecord[] }[] = [];
+      const workspace = Boolean(store.workspace?.());
       for (const t of tasks) {
-        if (t.state === 'done' || t.state === 'dropped' || parents.has(t.id) || !isStale(t, now)) continue;
+        if (t.state === 'done' || t.state === 'dropped' || parents.has(t.id)) continue;
+        if (workspace && isAgentSubtask(t)) {
+          const threads = this.proofThreads(t);
+          const judged = this.tasksJudged.get(t.id);
+          if (threads && !(judged && judged.snapshot === getProofSnapshot(t, threads))) proven.push({ t, threads });
+          continue;
+        }
+        if (!isStale(t, now)) continue;
         // Captured ideas can sit for weeks by design. Also never judge
         // a task against a project it has since been moved out of.
         if (store.workspace?.() && t.type === 'task' && t.state === 'todo' && (t.list === 'Backlog' || t.list === 'Up next')) continue;
+        // Nor a task the user added themselves: theirs to close, however
+        // long it sits. Nor any top-level task: the top of the list is
+        // theirs, even one an agent added for them (Mike, 17 Dec 2026, #137).
+        if (store.workspace?.() && (t.by === 'you' || (t.type === 'task' && !t.parentId))) continue;
         if (t.projectIds && !t.projectIds.includes(t.projectId)) continue;
         const judged = this.tasksJudged.get(t.id);
         if (judged && judged.snapshot === getTaskSnapshot(t) && now - judged.at < STALE_MS) continue;
         const list = byProject.get(t.projectId) ?? [];
         list.push(t);
         byProject.set(t.projectId, list);
+      }
+      for (let i = 0; i < proven.length; i += PROOF_SHOWN) {
+        if (this.stopped || this.paused || !store.on()) return;
+        try {
+          await this.closeProven(proven.slice(i, i + PROOF_SHOWN), tasks);
+        } catch (e) {
+          this.log.warn('librarian could not check finished subtasks', { error: String(e) });
+        }
       }
       for (const [projectId, items] of byProject) {
         if (this.stopped || this.paused || !store.on()) return;
@@ -2275,6 +2350,83 @@ export class Librarian {
       this.tasksRun = undefined;
     });
     return this.tasksRun;
+  }
+
+  // The finished threads an agent's subtask can be judged on (task-proof.ts).
+  private proofThreads(t: ProjectTask): ThreadRecord[] | undefined {
+    const byId = new Map(this.host.threadRecords().map((r) => [r.id, r]));
+    return getProofThreads(t, (id) => byId.get(id), (r) => isEligibleSiblingRecord(r, (cwd) => Boolean(this.models?.isPrivateFolder?.(cwd))));
+  }
+
+  // Agent subtasks whose threads have all finished, shown with those
+  // threads' last reports; one a report shows done closes as the
+  // librarian's, with the proof as its comment. No thread, inbox item or
+  // question: the user sees it only if they look at the task.
+  private async closeProven(batch: { t: ProjectTask; threads: ThreadRecord[] }[], tasks: ProjectTask[]): Promise<void> {
+    const store = this.taskStore!;
+    const models = this.models!;
+    const now = this.clock.now();
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const items: ProofItem[] = [];
+    for (const { t, threads } of batch) {
+      let comments: string[] = [];
+      try {
+        const page = await store.activity?.({ taskId: t.id });
+        comments = (page?.items ?? []).filter((a) => a.kind === 'comment').slice(-4).map((a) => a.body);
+      } catch {
+        // Comments are extra evidence; the reports alone will do.
+      }
+      items.push({
+        task: t,
+        parent: t.parentId ? byId.get(t.parentId) : undefined,
+        comments,
+        project: ((r) => (r && !r.folders.some((cwd) => this.models?.isPrivateFolder?.(cwd)) ? { title: r.title, state: r.state } : undefined))(this.projects.record(t.projectId)),
+        threads: threads.map((rec) => ({
+          rec,
+          reply: [...this.host.threadGist(rec.id, { recent: 2, chars: PROOF_REPLY_CHARS }).recent].reverse().find((m) => m.who === 'assistant')?.text ?? '',
+        })),
+      });
+    }
+    const res = await models.generate({ feature: 'projects', cwd: batch[0].threads[0].cwd, system: PROOF_SYSTEM, prompt: buildProofPrompt(items, now), maxTokens: 1500, strong: true });
+    if (this.stopped || this.paused || !store.on() || !store.workspace?.()) return;
+    if (!res.ok) {
+      this.log.info('librarian could not check finished subtasks', { reason: res.reason });
+      return;
+    }
+    this.rollDay();
+    this.used(res);
+    const verdicts = parseProofVerdicts(parseAnswer(res.value), items);
+    const current = store.list({ all: true });
+    const parents = getOpenTaskAncestors(current);
+    const live = new Map(current.map((t) => [t.id, t]));
+    const closed: { t: ProjectTask; why: string }[] = [];
+    for (const { t, threads } of batch) {
+      const now2 = live.get(t.id);
+      // Changed while the model was reading, or got open subtasks of its own.
+      if (!now2 || parents.has(t.id) || getTaskSnapshot(now2) !== getTaskSnapshot(t) || !isAgentSubtask(now2)) continue;
+      const v = verdicts.get(t.id);
+      if (!v) {
+        this.tasksJudged.set(t.id, { snapshot: getProofSnapshot(t, threads), at: now });
+        continue;
+      }
+      const why = `Finished${v.thread ? ` (thread ${v.thread.slice(0, 8)})` : v.from === 'project' ? ' (project state)' : ''}: ${v.proof}`;
+      try {
+        store.update(t.id, { rev: t.rev, state: 'done', by: 'librarian', comment: why });
+        closed.push({ t, why });
+      } catch (e) {
+        this.log.info('librarian could not close a finished subtask', { task: t.id, error: String(e) });
+      }
+    }
+    this.log.info('librarian checked finished subtasks', { shown: items.length, closed: closed.length });
+    if (closed.length) this.entry({
+      threadId: '',
+      threadTitle: '',
+      reason: 'tasks',
+      outcome: 'updated',
+      text: `Closed ${closed.length === 1 ? 'a finished subtask' : `${closed.length} finished subtasks`}: ${closed.map((c) => `#${c.t.number} "${c.t.title}" (${c.why})`).join('; ').slice(0, 600)}`,
+      projectIds: [...new Set(closed.flatMap((c) => listMemberships(c.t)))],
+    });
+    this.changed(false);
   }
 
   private async tidyTasks(rec: ProjectRecord, items: ProjectTask[]): Promise<void> {
@@ -2377,11 +2529,51 @@ export class Librarian {
     };
   }
 
+  /**
+   * For one pass: which repo folder a thread's memory is filed under, and
+   * whether a scope's memory is a private folder's, which is never sent to
+   * a model. That is a repo that is a folder marked private or inside one
+   * (by its folder's name, so one with no thread left counts, and by the
+   * threads there are; a worktree is its main checkout), and a project with
+   * a folder that is. Each folder is looked up once.
+   */
+  private privacy(vault: LibrarianVault): { repoOf(cwd: string): string | undefined; privateScope(scope: string): boolean } {
+    const isPrivate = (cwd: string) => Boolean(this.models?.isPrivateFolder?.(cwd));
+    const repos = new Map<string, string | undefined>();
+    const repoOf = (cwd: string) => {
+      if (!repos.has(cwd)) repos.set(cwd, vault.repoFolder(cwd, this.home));
+      return repos.get(cwd);
+    };
+    let marked: string[] | undefined;
+    let threads: Set<string | undefined> | undefined;
+    const known = new Map<string, boolean>();
+    const check = (scope: string) => {
+      if (scope.startsWith('projects/')) return Boolean(this.projects.record(scope.slice('projects/'.length))?.folders.some(isPrivate));
+      if (!scope.startsWith('repos/')) return false;
+      const folder = scope.slice('repos/'.length);
+      marked ??= (this.models?.privateFolders?.() ?? []).map(repoOf).filter((f): f is string => Boolean(f));
+      if (marked.some((f) => folder === f || folder.startsWith(`${f}-`))) return true;
+      threads ??= new Set(this.host.threadRecords().filter((t) => isPrivate(t.cwd)).map((t) => repoOf(t.cwd)));
+      return threads.has(folder);
+    };
+    return {
+      repoOf,
+      privateScope: (scope) => {
+        if (!known.has(scope)) known.set(scope, check(scope));
+        return known.get(scope)!;
+      },
+    };
+  }
+
   private dreamSoon(): void {
     if (this.stopped || this.dreamTimer) return;
     this.dreamTimer = this.clock.setTimeout(() => {
       this.dreamTimer = undefined;
-      void this.dreamSweep().catch((e: unknown) => this.log.warn('librarian dreamer pass failed', { error: String(e) })).finally(() => this.dreamSoon());
+      void this.dreamSweep()
+        .catch((e: unknown) => this.log.warn('librarian dreamer pass failed', { error: String(e) }))
+        .then(() => this.mergeSweep())
+        .catch((e: unknown) => this.log.warn('librarian merge pass failed', { error: String(e) }))
+        .finally(() => this.dreamSoon());
     }, DREAM_SWEEP_MS);
   }
 
@@ -2393,7 +2585,11 @@ export class Librarian {
    */
   dreamSweep(opts?: { force?: boolean }): Promise<void> {
     if (this.dreamRun) return this.dreamRun;
+    const merging = this.mergeRun;
     this.dreamRun = (async () => {
+      // One at a time with the merge pass: each acts on what it showed its
+      // model, and the other could fold or rewrite that meanwhile.
+      await merging?.catch(() => {});
       const vault = this.vault;
       if (this.stopped || !this.models || !vault?.on() || vault.mainRunner?.() === false) return;
       if (!opts?.force && (this.paused || this.current || this.off)) return;
@@ -2401,9 +2597,24 @@ export class Librarian {
       const since = now - DREAM_DAYS * 86_400_000;
       const records = this.host.threadRecords();
       const byId = new Map(records.map((t) => [t.id, t]));
+      // A worktree of a private repo is that repo: its memory is filed under the main checkout.
+      const privacy = this.privacy(vault);
+      const inPrivateRepo = (t: ThreadRecord) => Boolean(privacy.repoOf(t.cwd) && privacy.privateScope(`repos/${privacy.repoOf(t.cwd)}`));
+      // Quiet for DREAM_IDLE_MS, or kept waiting DREAM_BUSY_MAX_MS by never being.
+      const waiting: Record<string, number> = {};
+      const quiet = (t: ThreadRecord) => {
+        if (now - Date.parse(t.lastActivityAt) >= DREAM_IDLE_MS) return true;
+        waiting[t.id] = this.dream.busy?.[t.id] ?? now;
+        return Boolean(opts?.force) || now - waiting[t.id]! >= DREAM_BUSY_MAX_MS;
+      };
       const candidates = records
-        .filter((t) => t.lastSeq >= 2 && t.lastSeq > ((this.dream.seen ?? {})[t.id] ?? 0) && Date.parse(t.lastActivityAt) >= since && !this.models?.isPrivateFolder?.(t.cwd))
+        .filter((t) => t.lastSeq >= 2 && t.lastSeq > ((this.dream.seen ?? {})[t.id] ?? 0) && Date.parse(t.lastActivityAt) >= since && !this.models?.isPrivateFolder?.(t.cwd) && !inPrivateRepo(t) && quiet(t))
         .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+      // Kept across a restart, or a thread worked in all day would start its wait again.
+      const waited = Object.keys(this.dream.busy ?? {});
+      const moved = waited.length !== Object.keys(waiting).length || waited.some((id) => !(id in waiting));
+      this.dream.busy = waiting;
+      if (moved) this.changed(false);
       // A thread started from outside or at another runner's request, or
       // from a thread that was (threadTaint), never becomes live memory:
       // the Dreamer passes it by, marked seen, as remember would only offer
@@ -2433,18 +2644,22 @@ export class Librarian {
         return;
       }
 
-      const { prompt, threadsOf } = dreamPrompt(
+      // What each thread had when it was read: more may arrive while the model answers.
+      const readTo = new Map(due.map((t) => [t.id, t.lastSeq]));
+      const sent = dreamPrompt(
         vault,
         due.map((t) => ({
           id: t.id,
           title: t.title,
-          repoFolder: vault.repoFolder(t.cwd, this.home),
-          projectIds: (t.projects ?? []).map((p) => p.id),
+          repoFolder: privacy.repoOf(t.cwd),
+          // Not a project with a private folder: its memory stays out of the prompt.
+          projectIds: (t.projects ?? []).map((p) => p.id).filter((id) => !privacy.privateScope(`projects/${id}`)),
           gist: this.host.threadGist(t.id, { recent: 6, chars: 600 }),
         })),
       );
-      const res = await this.models.generate({ feature: 'projects', cwd: due[0].cwd, system: DREAM_SYSTEM, prompt, maxTokens: 3000 });
-      if (this.stopped) return;
+      const res = await this.models.generate({ feature: 'projects', cwd: due[0].cwd, system: DREAM_SYSTEM, prompt: sent.prompt, maxTokens: 3000 });
+      // Switched off, or no longer the runner that owns memory, while it answered.
+      if (this.stopped || !vault.on() || vault.mainRunner?.() === false) return;
       if (!res.ok) {
         if (!WAIT_FOR.includes(res.reason) || opts?.force) {
           this.dream.lastError = res.reason;
@@ -2457,84 +2672,21 @@ export class Librarian {
 
       this.rollDay();
       this.used(res);
-      const parsed = parseAnswer(res.value) as { writes?: unknown; proposals?: unknown; prune?: unknown; summary?: unknown } | undefined;
-      // Only the scopes the swept threads are in (their repos, their
-      // projects) and global: one thread can't have the Dreamer write into a
-      // repo or project it has nothing to do with.
-      const scopeOf = (rel: string) => (rel.startsWith('global/') ? 'global' : rel.split('/').slice(0, 2).join('/'));
-      const swept = (rel: string) => scopeOf(rel) === 'global' || threadsOf.has(scopeOf(rel));
-      const tier2Writes: Record<string, string> = {};
-      let writeCount = 0;
-      if (parsed?.writes && typeof parsed.writes === 'object' && !Array.isArray(parsed.writes)) {
-        for (const [rawRel, rawBody] of Object.entries(parsed.writes as Record<string, unknown>)) {
-          if (writeCount >= DREAM_MAX_WRITES) break;
-          if (typeof rawBody !== 'string' || !rawBody.trim()) continue;
-          const rel = normalizeVaultPath(rawRel);
-          // Dreamer writes only Tier-2 memory/topics, never project mirrors (GOALS/STATE/NOTES) or Tier-1 rules.
-          if (!rel || !isTier2VaultPath(rel) || /\/(?:GOALS|STATE|NOTES)\.md$/.test(rel) || !swept(rel)) continue;
-          tier2Writes[rel] = rawBody;
-          writeCount++;
-        }
+      const parsed = parseAnswer(res.value) as { writes?: unknown; append?: unknown; proposals?: unknown; prune?: unknown; summary?: unknown } | undefined;
+      // Its Tier-2 writes, appends and prunes, held to what it was shown
+      // (applyDream, which the memory eval runs too).
+      const done = applyDream(vault, parsed, sent, due.map((t) => t.id), vault.scrub);
+      if (!done.ok) {
+        // Nothing is marked read: the same threads are tried again next time.
+        this.dream.lastError = 'The memory vault could not save what was distilled.';
+        this.changed(false);
+        vault.onChange?.();
+        this.log.warn('librarian dreamer writes did not land', { threads: due.length });
+        return;
       }
-
-      // What the Dreamer writes came from threads it was told not to trust,
-      // and every later session is briefed from it. Each topic says it's the
-      // Dreamer's and from which threads; a write that reads like an
-      // instruction to agents waits in memory-offers/ (screen), and a new
-      // topic held there loses its index line so nothing live points at it.
-      const held = new Set<string>();
-      for (const [rel, body] of Object.entries(tier2Writes)) {
-        if (!isTier2TopicPath(rel)) continue;
-        const scope = scopeOf(rel);
-        tier2Writes[rel] = withDreamerSource(body, scope === 'global' ? due.map((t) => t.id) : threadsOf.get(scope)!);
-        if (instructionLikeMemory(body) && vault.read(rel) === undefined) held.add(rel);
-      }
-      for (const [rel, body] of Object.entries(tier2Writes)) {
-        if (!rel.endsWith('/MEMORY.md')) continue;
-        const scope = scopeOf(rel);
-        const gone = [...held].filter((t) => scopeOf(t) === scope).map((t) => `topics/${t.split('/').at(-1)}`);
-        if (gone.length) tier2Writes[rel] = body.split('\n').filter((l) => !gone.some((g) => l.includes(g))).join('\n');
-      }
-      // Prunes first, so an index merged below leaves out exactly the topics
-      // that went (at most DREAM_MAX_PRUNES; one pruneTopic refuses stays).
-      let prunedCount = 0;
-      const pruned: string[] = [];
-      if (Array.isArray(parsed?.prune)) {
-        for (const rawRel of parsed.prune) {
-          if (prunedCount >= DREAM_MAX_PRUNES) break;
-          if (typeof rawRel !== 'string') continue;
-          const rel = normalizeVaultPath(rawRel);
-          if (!rel || !isTier2TopicPath(rel) || !swept(rel)) continue;
-          if (vault.pruneTopic(rel, 'dreamer')) {
-            prunedCount++;
-            pruned.push(rel);
-          }
-        }
-      }
-      // Pruned and written in one answer: the prune stands, as it did when
-      // prunes went after the writes.
-      for (const rel of pruned) delete tier2Writes[rel];
-
-      // An index longer than the model was shown isn't replaced by its
-      // write, or the lines past the cut (the newest, as remember adds at
-      // the end) would go: its new lines are added to the index as it is
-      // now, and the lines of topics just pruned go from both.
-      for (const [rel, body] of Object.entries(tier2Writes)) {
-        if (!rel.endsWith('/MEMORY.md')) continue;
-        const scope = scopeOf(rel);
-        const gone = pruned.filter((p) => scopeOf(p) === scope).map((p) => `topics/${p.split('/').at(-1)}`);
-        const kept = (text: string) => text.split('\n').filter((l) => !gone.some((g) => l.includes(g))).join('\n');
-        const now = vault.read(rel);
-        tier2Writes[rel] = now === undefined || now.length <= DREAM_INDEX_SHOWN ? kept(body) : mergeIndexLines(kept(now), kept(body));
-      }
-
-      let appliedWrites = 0;
-      let heldWrites = 0;
-      if (Object.keys(tier2Writes).length) {
-        const applied = vault.applyInWorktree(tier2Writes, { author: 'dreamer', scrub: vault.scrub, screen: true });
-        appliedWrites = applied.results.filter((r) => r.outcome === 'written').length;
-        heldWrites = applied.results.filter((r) => r.outcome === 'quarantined_offer').length;
-      }
+      const appliedWrites = done.written;
+      let heldWrites = done.held;
+      const prunedCount = done.pruned.length;
 
       let proposedCount = 0;
       if (parsed?.proposals && typeof parsed.proposals === 'object' && !Array.isArray(parsed.proposals)) {
@@ -2542,7 +2694,7 @@ export class Librarian {
           if (proposedCount >= DREAM_MAX_PROPOSALS) break;
           if (typeof rawBody !== 'string' || !rawBody.trim()) continue;
           const rel = normalizeVaultPath(rawRel);
-          if (!rel || !isTier1VaultPath(rel) || !swept(rel)) continue;
+          if (!rel || !isTier1VaultPath(rel) || !sent.scopes.has(dreamScopeOf(rel))) continue;
           const out = vault.proposeRule(rel, rawBody, { author: 'dreamer', scrub: vault.scrub, screen: true });
           if (out.outcome === 'proposed_tier1') proposedCount++;
           else if (out.outcome === 'quarantined_offer') heldWrites++;
@@ -2550,7 +2702,10 @@ export class Librarian {
       }
 
       const nextSeen: Record<string, number> = { ...seen };
-      for (const t of due) nextSeen[t.id] = t.lastSeq;
+      for (const t of due) {
+        nextSeen[t.id] = readTo.get(t.id) ?? t.lastSeq;
+        delete this.dream.busy?.[t.id];
+      }
       const entries = Object.entries(nextSeen);
       if (entries.length > DREAM_SEEN_CAP) {
         const liveIds = new Set(this.host.threadRecords().map((t) => t.id));
@@ -2581,6 +2736,113 @@ export class Librarian {
   }
 
   // ------------------------------------------------------------- notes
+
+  /**
+   * The Dreamer's merge pass (dream-merge.ts), over the one scope that is
+   * most overdue for it: the longest index past MERGE_MIN_ENTRIES that the
+   * Dreamer writes in and that hasn't had a pass for MERGE_EVERY_MS. The
+   * model names groups of topics on one subject from the index alone, and
+   * candidates to prune; code folds each group into one of its topics
+   * (nothing rewritten), and a prune only stands after a second call that is
+   * shown the whole topic. Written before anything is removed, so a crash
+   * between leaves a topic twice, never gone.
+   */
+  mergeSweep(opts?: { force?: boolean }): Promise<void> {
+    if (this.mergeRun) return this.mergeRun;
+    const dreaming = this.dreamRun;
+    this.mergeRun = (async () => {
+      await dreaming?.catch(() => {});
+      const vault = this.vault;
+      if (this.stopped || !this.models || !vault?.on() || vault.mainRunner?.() === false || !vault.listScopes) return;
+      if (!opts?.force && (this.paused || this.current || this.off)) return;
+      const now = this.clock.now();
+      const last = this.dream.merged ?? {};
+      // Asked afresh each time: a folder can be marked private while a call is out.
+      const privateScope = (scope: string) => this.privacy(vault).privateScope(scope);
+      let pick: { scope: string; index: string; entries: ReturnType<typeof mergeEntries> } | undefined;
+      let skipped = false;
+      for (const scope of vault.listScopes()) {
+        if (!opts?.force && now - (last[scope] ?? 0) < MERGE_EVERY_MS) continue;
+        if (privateScope(scope)) continue;
+        const index = vault.read(`${scope}/MEMORY.md`);
+        if (index === undefined || index.split('\n').filter((l) => /^[-*+]\s/.test(l)).length <= MERGE_MIN_ENTRIES) continue;
+        const entries = mergeEntries(index, (slug) => vault.read(`${scope}/topics/${slug}.md`));
+        // Only where the Dreamer writes: those are the indexes it is sent
+        // already, and the ones it makes long. Any other long one isn't
+        // read through again for a day.
+        if (entries.length <= MERGE_MIN_ENTRIES || !entries.some((e) => e.dreamers)) {
+          if (!opts?.force) {
+            this.dream.merged = { ...this.dream.merged, [scope]: now };
+            skipped = true;
+          }
+          continue;
+        }
+        if (!pick || entries.length > pick.entries.length) pick = { scope, index, entries };
+      }
+      if (skipped) this.changed(false);
+      if (!pick) return;
+      const { scope, entries } = pick;
+      const tried = () => {
+        this.dream.merged = { ...this.dream.merged, [scope]: now };
+        this.changed(false);
+      };
+      // Switched off, or no longer the runner that owns memory, while a call was out.
+      const over = () => this.stopped || !vault.on() || vault.mainRunner?.() === false;
+      const first = await this.models.generate({ feature: 'projects', cwd: this.home, system: MERGE_SYSTEM, prompt: mergePrompt(scope, entries), maxTokens: 2500 });
+      if (over()) return;
+      if (!first.ok) {
+        // No room now is tried again next time; anything else waits a day.
+        if (!WAIT_FOR.includes(first.reason)) {
+          this.log.info('librarian merge pass could not run', { scope, reason: first.reason });
+          tried();
+        }
+        return;
+      }
+      this.rollDay();
+      this.used(first);
+      const plan = mergePlan(parseAnswer(first.value), entries);
+      const { folded: gone, into } = foldGroups(vault, scope, entries, plan.groups, vault.scrub);
+      const folded = gone.length;
+      const groups = into.length;
+      const candidates = pruneCandidates(vault, scope, entries, plan.prune);
+      let pruned: { slug: string; why: string }[] = [];
+      if (candidates.length && !privateScope(scope)) {
+        // Deleting is the stronger model's call, and it sees the whole of each note.
+        const second = await this.models.generate({ feature: 'projects', cwd: this.home, system: PRUNE_SYSTEM, prompt: prunePrompt(scope, candidates), maxTokens: 800, strong: true });
+        if (over()) return;
+        if (second.ok) {
+          this.used(second);
+          pruned = pruneTopics(vault, scope, entries, prunePicks(parseAnswer(second.value), candidates), vault.scrub);
+        } else {
+          this.log.info('librarian merge pass could not ask about pruning', { scope, reason: second.reason });
+          // No room just now, and nothing done yet: the whole pass is tried again next time.
+          if (WAIT_FOR.includes(second.reason) && !folded) return;
+        }
+      }
+
+      tried();
+      const where = scope === 'global' ? 'global memory' : `${scope}'s memory`;
+      if (folded || pruned.length) {
+        this.entry({
+          threadId: '',
+          threadTitle: '',
+          reason: 'notes',
+          outcome: 'updated',
+          text: [
+            `Tidied ${where}, ${entries.length} entries to ${entries.length - folded - pruned.length}`,
+            ...(folded ? [`folded ${folded} into ${groups} on the same subject (${into.slice(0, 5).join(', ')})`] : []),
+            ...(pruned.length ? [`removed ${pruned.length} that were finished work (${pruned.map((p) => `${p.slug}${p.why ? `: ${p.why}` : ''}`).join('; ')})`] : []),
+          ].join('; ').slice(0, 700),
+          projectIds: scope.startsWith('projects/') ? [scope.slice('projects/'.length)] : [],
+        });
+        vault.onChange?.();
+      }
+      this.log.info('librarian merge pass finished', { scope, entries: entries.length, groups, folded, pruned: pruned.length });
+    })().finally(() => {
+      this.mergeRun = undefined;
+    });
+    return this.mergeRun;
+  }
 
   // Agents add to a project's notes as they go, and they grew into a log
   // of everything that landed until Threadbear's hit the cap and a note was

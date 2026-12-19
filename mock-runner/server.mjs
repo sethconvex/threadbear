@@ -29,7 +29,6 @@ import { fileURLToPath } from 'node:url';
 import { reviewDraft, reviewReply, sameDraft } from '../runner/src/reviews.ts';
 import { authProof, isNonce, newNonce } from '../runner/src/rpc-auth.ts';
 import { wellFormedJson } from '../runner/src/well-formed-json.ts';
-import { coordinatorDemo } from './coordinators.mjs';
 
 // Outgoing JSON must have no lone UTF-16 surrogates (serde_json drops the
 // whole WebSocket message), and text cuts / streaming deltas shouldn't split
@@ -413,9 +412,6 @@ const settings = {
     privateFolders: ['~/dev/clients/acme'],
   },
 };
-if (process.env.TB_MOCK_COORDINATORS) {
-  settings.experiments = [{ id: 'coordinators', name: 'Project coordinators', does: 'Keep a project moving with a coordinator and helpers.', on: true }];
-}
 if (process.env.TB_MOCK_REVIEWERS) {
   settings.labReviewers = [{ provider: 'codex', effort: 'high' }, { provider: 'grok', model: 'grok-4.7', effort: 'high' }, { provider: 'claude', effort: 'high' }];
   settings.labPanel = [{ provider: 'codex', effort: 'high' }, { provider: 'opencode', model: 'google/gemini-4-neon', effort: 'high' }];
@@ -488,6 +484,16 @@ let yearTokenFlow;
 // mac-mini's switch, and its send held by mock.holdShares until
 // mock.releaseShares, so the spinner can be looked at.
 let loginShare;
+// Get this Mac's memory (runners.memoryAccess, runners.setMemoryAccess):
+// mac-mini's switch, never chosen at first. Its set is held by
+// mock.holdMemory until mock.releaseMemory, so the spinner can be looked at,
+// and the one after mock.refuseMemory is refused, so the switch goes back.
+let memoryAccess = 'unset';
+let memoryHold;
+let memoryRefuse = false;
+// mock.revokeMemoryRunner: its key was revoked elsewhere, so it has no switch
+// any more: it's no longer listed, and a set for it is refused.
+let memoryRevoked = false;
 // Experiment runnerScreens (RunnerInfo.screen): each runner's shared screen.
 // This Mac's is off; mac-mini's waits for macOS's permission (and keeps its
 // hand-written address, which wins: runners.list gives it without its
@@ -537,6 +543,7 @@ addDemoSchedules();
 let projects = [];
 let librarian;
 const MOCK_GATEWAY = 'https://mac-mini.example.ts.net:8443';
+let sharedConnectors;
 let connectors = {
   state: 'ok',
   url: MOCK_GATEWAY,
@@ -550,15 +557,6 @@ let connectors = {
   ],
 };
 addDemoProjects();
-const coordinatorRequest = process.env.TB_MOCK_COORDINATORS ? coordinatorDemo({
-  threads, projects, broadcast, projectChanged: broadcastProjects, threadChanged: broadcastSummary, error: rpcError,
-  accountFor(p) {
-    const pool = p.poolId ? poolOf(p.poolId) : undefined;
-    const id = p.accountId ?? (pool ? pickInPool(pool, providerOfModel(p.model)) : defaults.accountId);
-    if (providerOf(id) !== 'claude') throw rpcError(-32602, 'Coordinators currently support Claude. Choose a Claude pool and model.');
-    return id;
-  },
-}) : undefined;
 if (process.env.TB_MOCK_LIVE_PAGES) addLivePageDemo(process.env.TB_MOCK_LIVE_PAGES);
 // The experiments the mock's hello says are on: nested threads with
 // TB_MOCK_NESTED, etc.
@@ -567,10 +565,9 @@ function mockExperiments() {
     'scheduleRunLog',
     // TB_MOCK_NESTED_OFF keeps its demo threads with the experiment off.
     ...(process.env.TB_MOCK_NESTED && !process.env.TB_MOCK_NESTED_OFF ? ['nestedThreads'] : []),
-    ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
-    ...(process.env.TB_MOCK_SEND_FAST ? ['sendFastOnce'] : []),
+    ...(process.env.TB_MOCK_SVG_PREVIEWS ? ['svgPreviews'] : []),
   ];
 }
 
@@ -1198,10 +1195,6 @@ let mockArtifacts;
 let mockAccessRequests = [];
 
 async function dispatch(client, method, p) {
-  if (coordinatorRequest && (method.startsWith('coordinators.') || ['mock.coordinatorFinish', 'mock.coordinatorVerify', 'mock.coordinatorNotesChanged', 'mock.coordinatorAsk', 'mock.coordinatorTaskBoard'].includes(method))) {
-    if (method.startsWith('coordinators.') && !settings.experiments.find((e) => e.id === 'coordinators')?.on) throw rpcError(-32602, 'The coordinator experiment is off.');
-    return coordinatorRequest(method, p);
-  }
   switch (method) {
     case 'mock.moveLivePage': {
       const file = [...livePages.values()].find((row) => row.title === 'Walk sharing RSVP')?.path;
@@ -1810,6 +1803,8 @@ async function dispatch(client, method, p) {
           if (p.verdict) s.archiveVerdict = p.verdict;
           else delete s.archiveVerdict;
           lastArchive = { threadId: s.id, verdict: p.verdict ?? null };
+          // Like the runner: his tasks that were waiting on it close now.
+          if (!p.byAgent && (p.archivedBy ?? 'mike') === 'mike') closeTasksWith(s.id);
         }
       }
       if (p.starred === true) s.starredAt ??= iso();
@@ -2084,6 +2079,43 @@ async function dispatch(client, method, p) {
     }
     case 'mock.taskByTitle':
       return { task: tasksOf().find((task) => task.title === p.title) };
+    case 'mock.taskTouched': {
+      // Nobody has changed this task for `daysAgo` days.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      task.updatedAt = iso(-p.daysAgo * 86400000);
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskAutoFilled': {
+      // The small model filled these fields from what was typed, as the
+      // real runner's task-autofill.ts does after a save.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      Object.assign(task, p.fields);
+      task.autoFilled = Object.keys(p.fields).map((k) => (k === 'projectIds' ? 'projects' : k));
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskAutoFilling': {
+      // The model is still filling these fields in (`autoFilling`), as the
+      // real runner says from the save until it answers; [] says it has.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      if (Array.isArray(p.fields) && p.fields.length) task.autoFilling = [...p.fields];
+      else delete task.autoFilling;
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskClosing': {
+      // An agent in `threadId` finished this task of the user's: it waits,
+      // ticked, to close when they archive that thread.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      task.closing = { threadId: p.threadId, on: true };
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
     case 'mock.taskActivity':
       return listTaskActivity(p);
     case 'mock.threadByTitle': {
@@ -2469,6 +2501,21 @@ async function dispatch(client, method, p) {
         : undefined;
       return loginShare ?? { runnerId: BRUCE, on: false, state: 'off' };
     }
+    case 'runners.memoryAccess':
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      return { runners: memoryRevoked ? [] : [{ runnerId: BRUCE, access: memoryAccess }] };
+    case 'runners.setMemoryAccess': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (p.runnerId !== BRUCE || typeof p.on !== 'boolean') throw rpcError(-32602, "That isn't another of your runners.");
+      if (memoryHold) await memoryHold.promise;
+      if (memoryRevoked) throw rpcError(-32602, "Runner runner_mini has no key of its own (tb runner list shows them), so there's no memory switch for it.");
+      if (memoryRefuse) {
+        memoryRefuse = false;
+        throw rpcError(-32602, "Runner runner_mini hasn't connected yet: set this once it has.");
+      }
+      memoryAccess = p.on ? 'on' : 'off';
+      return { runnerId: BRUCE, access: memoryAccess };
+    }
     case 'runners.setOrder': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       if (!Array.isArray(p.runnerIds) || !p.runnerIds.every((x) => typeof x === 'string')) throw rpcError(-32602, 'runnerIds must be a list of runner ids');
@@ -2634,6 +2681,7 @@ async function dispatch(client, method, p) {
     case 'tasks.list':
     case 'tasks.create':
     case 'tasks.update':
+    case 'tasks.delete':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       return taskRequest(method, p);
     // The Connectors gateway (docs/protocol/panels.md, "Connectors"): a made-up
@@ -2658,9 +2706,28 @@ async function dispatch(client, method, p) {
     case 'connectors.shared':
     case 'connectors.configure':
       if (oldRunner) throw rpcError(-32601, 'Unknown method');
+      if (sharedConnectors) {
+        if (method === 'connectors.configure') {
+          const service = sharedConnectors.services.find((s) => s.id === p.id);
+          if (service && p.action === 'enable' && sharedConnectors.state !== 'remote') {
+            sharedConnectors.state = 'running';
+            Object.assign(service, { enabled: true, state: 'signed_out' });
+          }
+          if (service && p.action === 'open') service.state = 'connected';
+          // Set up with an agent: a thread that makes the user's own app.
+          if (service?.setup === 'agent' && p.action === 'setup') {
+            const made = await dispatch(client, 'threads.create', { text: `Set up ${service.title} for my agents.`, title: `Set up ${service.title}` });
+            return { ...sharedConnectors, threadId: made.thread.id, thread: made.thread };
+          }
+        }
+        return sharedConnectors;
+      }
       return {
         state: 'running', offered: false,
-        services: [{id:'gmail',title:'Gmail · Personal',enabled:true,state:'connected',message:'Signed in'}],
+        services: [
+          { id: 'gmail', title: 'Gmail · Personal', enabled: true, state: 'connected', message: 'Signed in' },
+          { id: 'deepwiki', title: 'DeepWiki', enabled: false, state: 'disabled' },
+        ],
         matches: [{id:'demo',service:'Gmail · Personal',provider:'Codex',action:'List labels',evidence:'Both connections found the same 34 labels.',applied:p.action==='apply'}],
       };
     case 'connectors.status':
@@ -3055,6 +3122,22 @@ async function dispatch(client, method, p) {
       shareHold?.release();
       shareHold = undefined;
       return { ok: true };
+    case 'mock.holdMemory': {
+      let release;
+      const promise = new Promise((r) => { release = r; });
+      memoryHold = { promise, release };
+      return { ok: true };
+    }
+    case 'mock.releaseMemory':
+      memoryHold?.release();
+      memoryHold = undefined;
+      return { ok: true };
+    case 'mock.refuseMemory':
+      memoryRefuse = true;
+      return { ok: true };
+    case 'mock.revokeMemoryRunner':
+      memoryRevoked = true;
+      return { ok: true };
     case 'mock.holdTokens': {
       let release;
       const promise = new Promise((r) => { release = r; });
@@ -3102,6 +3185,7 @@ async function dispatch(client, method, p) {
       return { scheduled: true, waitingFor };
     }
     case 'mock.connectors': {
+      if (p.shared) sharedConnectors = p.shared;
       // { state?, error?, services? }: replaces what connectors.status
       // answers and sends connectors.updated.
       connectors = { ...connectors, state: p.state ?? 'ok', services: Array.isArray(p.services) ? p.services : connectors.services, checkedAt: iso() };
@@ -3212,14 +3296,6 @@ async function dispatch(client, method, p) {
       return { ok: true };
     case 'mock.restart':
       return restartNow(p);
-    case 'mock.coordinatorExperiment': {
-      if (pendingSettingsUpdates.size) await Promise.allSettled([...pendingSettingsUpdates]);
-      const experiment = settings.experiments?.find((e) => e.id === 'coordinators');
-      if (!experiment) throw rpcError(-32601, 'The coordinator fixture is off.');
-      experiment.on = Boolean(p.on);
-      if (p.notify !== false) broadcastSettings();
-      return {};
-    }
     // The runner going away with no notice first (it crashed, or was
     // stopped): the apps say they can't reach it, rather than "restarting".
     case 'mock.goAway':
@@ -3329,6 +3405,25 @@ async function dispatch(client, method, p) {
         persist(id, { type: 'assistant.text', itemId: `wake_${i}`, text: turn.reply, ts: at(clock + 3) }, turnId);
         persist(id, { type: 'turn.completed', turnId, outcome: 'completed', durationMs: 5000, ts: at(clock + 5) }, turnId);
       }
+      setStatus(id, 'idle');
+      return { thread: t.summary };
+    }
+    case 'mock.scheduleWake': {
+      // A thread its agent put to sleep until its PR watch ran, then woken
+      // by the watch's message, whose check printed tab-separated fields
+      // (thread 9390dd2c, 18 Dec 2026): the folded line drew the fields as
+      // wide gaps and a commit's whole hash.
+      const t = need(p.threadId);
+      const id = t.summary.id;
+      persist(id, { type: 'user.message', text: 'Watch the docs PR and tell me when Seth reviews it', images: [] }, 'turn_ask');
+      persist(id, { type: 'turn.started' }, 'turn_ask');
+      persist(id, { type: 'assistant.text', itemId: 'ask_m', text: 'Watching it every 30 minutes.', final: true }, 'turn_ask');
+      persist(id, { type: 'turn.completed', outcome: 'completed', durationMs: 5000, needs: 'nothing' }, 'turn_ask');
+      persist(id, { type: 'system.note', text: 'Hibernating until "Watch Cascade Delete docs PR #65178" runs, as the agent was asked to.' });
+      persist(id, { type: 'user.message', text: '[Scheduled: "Watch Cascade Delete docs PR #65178", Every 30 minutes]\n\nLook at the PR again.\n\nIts check found this:\n\n```\nPR #65178 changed: OPEN\t2\t2\t893d05f92c81ec8bd996c5aa01\n```', images: [], origin: 'schedule' }, 'turn_watch');
+      persist(id, { type: 'turn.started' }, 'turn_watch');
+      persist(id, { type: 'assistant.text', itemId: 'watch_m', text: 'Seth approved it and it merged.', final: true }, 'turn_watch');
+      persist(id, { type: 'turn.completed', outcome: 'completed', durationMs: 5000, needs: 'nothing' }, 'turn_watch');
       setStatus(id, 'idle');
       return { thread: t.summary };
     }
@@ -4631,9 +4726,13 @@ function addDemoSchedules() {
 const taskComments = [];
 function listTaskActivity(p) {
   const threadId = 'demo_sqlite_vs_files';
-  const base = { threadId, taskId: 't_demo0006', by: 'agent', createdAt: threads.get(threadId)?.events.at(-1)?.ts ?? iso() };
+  const base = { threadId, taskId: 't_demo0006', by: 'agent', provider: 'claude', model: 'claude-opus-5-5', createdAt: threads.get(threadId)?.events.at(-1)?.ts ?? iso() };
   const items = [
     { ...base, id: 'comparison', kind: 'created', body: 'Created Compare SQLite and plain files' },
+    { ...base, id: 'details', kind: 'updated', body: 'Changed description · Changed links' },
+    { ...base, id: 'started', kind: 'updated', body: 'To do → In progress' },
+    { ...base, id: 'finished', kind: 'updated', body: 'In progress → Done' },
+    { ...base, id: 'reopened', kind: 'updated', body: 'Done → To do' },
     { ...base, id: 'files', kind: 'comment', body: 'Plain files keep one thread per file and are easier to inspect.' },
     ...taskComments,
   ];
@@ -4644,21 +4743,40 @@ let projectTasks;
 function demoTasks() {
   const t = (n, title, state, extra = {}) => ({
     id: `t_demo${String(n).padStart(4, '0')}`, number: n, projectId: 'p_3b1d9e20', type: 'task', title, state,
-    threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso(), updatedAt: iso(), ...extra,
+    // Added an hour apart, the highest number last, so newest-first has an order to show.
+    threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso((n - 10) * 3600000), updatedAt: iso(), ...extra,
   });
+  // A local date `days` from today, as the New task box saves one, for the
+  // Tasks button's badge (overdue and due today).
+  const day = (days) => {
+    const d = new Date(Date.now() + days * 86400000);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
   return [
     t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', list: 'Milestone 1', priority: 'high', options: [{ label: 'A' }, { label: 'B' }] }),
     t(2, 'Make uploads resume after a crash', 'doing', { list: 'Milestone 1', priority: 'high', kind: 'feature', details: 'Resume chunked uploads from the last acknowledged byte offset.', links: [{ title: 'Upload spec', url: 'https://example.com/upload-spec' }], threadIds: ['demo_upload_resume'] }),
     t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', list: 'Milestone 1', closedAt: iso() }),
-    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug' }),
+    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug', due: day(-1) }),
     t(5, 'Relay keys', 'waiting', { list: 'Backlog', priority: 'medium', kind: 'chore', owner: { kind: 'person', name: 'Wayne' } }),
-    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'] }),
+    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'], due: day(0) }),
     t(7, 'Ship the release notes', 'done', { list: 'Milestone 1', closedAt: iso() }),
     ...(process.env.TB_MOCK_TASK_READY === '1' ? [
       t(8, 'Verify the watcher after Bruce switches hosts', 'todo', { threadIds: ['demo_sqlite_vs_files'], ready: { id: 'example-report', why: 'The migration thread confirmed the switch.', expiresAt: Date.now() + 3600000 } }),
       t(9, 'Message the tea room when on the bus', 'todo', { list: 'Backlog', ready: { id: 'example-chat', why: 'You mentioned you’re on the bus.', inlineThreadId: 'demo_sqlite_vs_files', expiresAt: Date.now() + 3600000 } }),
     ] : []),
   ];
+}
+// The tasks waiting to close with a thread the user archived: the ticked
+// ones are done, and none of them waits any longer.
+function closeTasksWith(threadId) {
+  const projects = new Set();
+  for (const task of tasksOf()) {
+    if (task.closing?.threadId !== threadId) continue;
+    if (task.closing.on && task.state !== 'done' && task.state !== 'dropped') Object.assign(task, { state: 'done', closedAt: iso(), updatedAt: iso(), rev: task.rev + 1 });
+    delete task.closing;
+    projects.add(task.projectId);
+  }
+  for (const projectId of projects) broadcast('tasks.updated', { projectId, tasks: tasksOf(projectId) });
 }
 function tasksOf(projectId) {
   projectTasks ??= demoTasks();
@@ -4678,13 +4796,29 @@ function taskRequest(method, p) {
   }
   const workspace = process.env.TB_MOCK_TASK_WORKSPACE === '1';
   if (method === 'tasks.list') return { on: true, workspace, tasks: tasksOf(p.projectId) };
+  // Gone for good, with everything under it (project-tasks-store.ts remove).
+  if (method === 'tasks.delete') {
+    const top = projectTasks.find((x) => x.id === p.taskId);
+    if (!top) throw rpcError(-32602, `No task ${p.taskId}.`);
+    const gone = new Set([top.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const x of projectTasks) if (x.parentId && gone.has(x.parentId) && !gone.has(x.id)) grew = gone.add(x.id) && true;
+    }
+    projectTasks = projectTasks.filter((x) => !gone.has(x.id));
+    broadcast('tasks.updated', { projectId: top.projectId, tasks: tasksOf(top.projectId) });
+    return { deleted: [...gone] };
+  }
   let task;
   if (method === 'tasks.create') {
     if (workspace) p = { ...p, projectId: p.projectId ?? p.projectIds?.[0] ?? 'unfiled' };
     if (!workspace || p.projectId !== 'unfiled') needProject(p.projectId);
     const n = Math.max(0, ...tasksOf(p.projectId).map((x) => x.number)) + 1;
-    task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
-    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links', 'projectIds', 'tags']) {
+    task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: typeof p.threadId === 'string' && p.threadId ? [p.threadId] : [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
+    // autoTitle and autoFields are kept so a spec can see what was left on
+    // automatic; the real runner fills those in the background instead
+    // (task-autofill.ts).
+    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links', 'projectIds', 'tags', 'offer', 'autoTitle', 'autoFields']) {
       if (p[key] !== undefined && p[key] !== null) task[key] = p[key];
     }
     if (!task.title) throw rpcError(-32602, 'A task needs a title.');
@@ -4697,7 +4831,16 @@ function taskRequest(method, p) {
       broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
       return { task };
     }
-    if (p.state) delete task.ready;
+    if (typeof p.closing === 'boolean') {
+      if (!task.closing) throw rpcError(-32602, "That task isn't waiting to close with a thread.");
+      task.closing = { ...task.closing, on: p.closing };
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    if (p.state) {
+      delete task.ready;
+      delete task.closing;
+    }
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
     for (const key of ['title', 'type', 'state', 'owner', 'parentId', 'details', 'answer', 'due', 'list', 'priority', 'kind', 'links', 'projectIds', 'tags']) {
       if (p[key] === null) delete task[key];
@@ -5555,6 +5698,13 @@ function loadFixtures() {
         event.threadId = summary.id;
         if (event.images) event.images = fixPaths(event.images);
         if (event.type === 'review.updated') event.review.options = event.review.options.map((option) => ({ ...option, image: fixPaths([option.image])[0] }));
+        if (event.type === 'review.updated' && process.env.TB_MOCK_REVIEW_TABS) {
+          for (const option of event.review.options) {
+            option.question = ['A','B'].includes(option.id) ? 'Account' : 'Fallback';
+            if (option.id === 'B' || option.id === 'C') option.suggested = true;
+          }
+          delete event.review.recommended;
+        }
         if (event.type === 'review.updated' && process.env.TB_MOCK_REVIEW_NOTES) addCanvasMarks(event.review);
         return event;
       });

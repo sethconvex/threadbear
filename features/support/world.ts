@@ -16,6 +16,8 @@ const startingScriptedTurns = process.env.MOCK_SCRIPTED_TURNS;
 
 setDefaultTimeout(90_000);
 
+type CheckResult<T> = T | undefined | false | null | '' | 0;
+
 export class ThreadbearWorld extends World {
   app: Driver;
   /** Remove a scenario's files only after the app and its shells have ended. */
@@ -44,12 +46,14 @@ export class ThreadbearWorld extends World {
   }
 
   /** Waits until a dump passes `check` (it's slow to land, as everything is). */
-  async until<T>(what: string, check: (d: Dump) => T | undefined | false | null | '' | 0, ms = 15_000): Promise<T> {
+  async until<T>(what: string, check: (d: Dump) => CheckResult<T> | Promise<CheckResult<T>>, ms = 15_000): Promise<T> {
     const deadline = Date.now() + ms;
     let last: Dump | undefined;
     for (;;) {
       last = await this.app.dump();
-      const got = check(last);
+      // Some checks ask the mock runner or read the window’s controls.
+      // The promise itself is truthy even when the answer is false.
+      const got = await check(last);
       if (got) return got;
       if (Date.now() > deadline) throw new Error(`Never saw: ${what}\n\n${describe(last)}`);
       await sleep(120);
@@ -160,7 +164,7 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // each state (MOCK_VIRTUAL_RUNNERS in its server.mjs).
   if (pickle.tags.some((t) => t.name === '@virtual-runners')) process.env.MOCK_VIRTUAL_RUNNERS = '1';
   else delete process.env.MOCK_VIRTUAL_RUNNERS;
-  // Nested threads: the mock's coordinator and the threads it started, with
+  // Nested threads: the mock's starter thread and the threads it started, with
   // the nestedThreads experiment on, or off with @nested-threads-off.
   const nestedOff = pickle.tags.some((t) => t.name === '@nested-threads-off');
   if (nestedOff || pickle.tags.some((t) => t.name === '@nested-threads')) process.env.TB_MOCK_NESTED = '1';
@@ -186,29 +190,23 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  if (pickle.tags.some((t) => t.name === '@composer.sendfastonce')) process.env.TB_MOCK_SEND_FAST = '1';
-  else delete process.env.TB_MOCK_SEND_FAST;
+  if (pickle.tags.some((t) => t.name === '@composer.svgpreviews')) process.env.TB_MOCK_SVG_PREVIEWS = '1';
+  else delete process.env.TB_MOCK_SVG_PREVIEWS;
   // The Live pages list: seeds the mock's made-up pages (@live-pages), or
   // answers `{ on: false, pages: [] }` as a box runner does (@live-pages-off).
   if (pickle.tags.some((t) => t.name === '@live-pages')) process.env.TB_MOCK_PAGES_LIST = '1';
   else delete process.env.TB_MOCK_PAGES_LIST;
   if (pickle.tags.some((t) => t.name === '@live-pages-off')) process.env.TB_MOCK_PAGES_LIST_OFF = '1';
   else delete process.env.TB_MOCK_PAGES_LIST_OFF;
-  // The projectTasks experiment, on in the mock unless @project-tasks-off (or
-  // @coordinators without @projects.tasks, since coordinator specs test the
-  // legacy coordinator task board that projectTasks replaces).
+  // The projectTasks experiment, on in the mock unless @project-tasks-off.
   if (pickle.tags.some((t) => t.name === '@task-workspace')) process.env.TB_MOCK_TASK_WORKSPACE = '1';
   else delete process.env.TB_MOCK_TASK_WORKSPACE;
   if (pickle.tags.some((t) => t.name === '@task-ready')) process.env.TB_MOCK_TASK_READY = '1';
   else delete process.env.TB_MOCK_TASK_READY;
-  const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
-  if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
-    process.env.TB_MOCK_TASKS_OFF = '1';
-  } else {
-    delete process.env.TB_MOCK_TASKS_OFF;
-  }
-  if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
-  else delete process.env.TB_MOCK_COORDINATORS;
+  if (pickle.tags.some((t) => t.name === '@project-tasks-off')) process.env.TB_MOCK_TASKS_OFF = '1';
+  else delete process.env.TB_MOCK_TASKS_OFF;
+  if (pickle.tags.some((t) => t.name === '@review.tabs')) process.env.TB_MOCK_REVIEW_TABS = '1';
+  else delete process.env.TB_MOCK_REVIEW_TABS;
   // Example annotations on the demo review.
   if (pickle.tags.some((t) => t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_NOTES = '1';
   else delete process.env.TB_MOCK_REVIEW_NOTES;
@@ -225,6 +223,11 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   else delete process.env.TB_MOCK_ASK;
   if (pickle.tags.some((t) => t.name === '@slow-ask')) process.env.TB_MOCK_ASK_MS = '2500';
   else delete process.env.TB_MOCK_ASK_MS;
+  // Made-up Chrome windows for a web link's "Open in Chrome" submenu,
+  // front to back, as "profile: title" (reply-links.feature).
+  if (pickle.tags.some((t) => t.name === '@chrome-windows')) {
+    process.env.THREADBEAR_TEST_CHROME_WINDOWS = 'Alex: PR #12 · alex/app | Work: Studio | Alex: Slack';
+  } else delete process.env.THREADBEAR_TEST_CHROME_WINDOWS;
   // A stand-in BrowserBear, its folder handed to the app. Without the tag the
   // app has none: a scripted app never reaches the real one.
   if (pickle.tags.some((t) => t.name === '@browserbear')) {

@@ -5,7 +5,7 @@
 // is on. Here the runner runs it, under a Python helper in a pseudo-terminal,
 // and hands back only the claude.ai page to approve it on. Mike approves it
 // in his browser on any Mac, the app sends the code that page shows, and the
-// helper types it in and writes threadbear-token.json in the login's folder
+// helper types it in and writes the file in the runner's secrets folder
 // itself, as the Terminal helper does. The token stays in that process and
 // the file: the helper tells this file only `url`, `done` or `failed`, and
 // never passes on anything else setup-token printed.
@@ -15,10 +15,9 @@
 // URL out of the pty by hand: hours, mostly waiting (thread 75026195, 18 Nov).
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import type { Account } from './protocol.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
-import { TOKEN_FILE } from './year-token.ts';
+import { getYearTokenPath } from './year-token.ts';
 
 type YearTokenState = 'idle' | 'starting' | 'waiting' | 'checking' | 'done' | 'failed';
 export type YearTokenAnswer = { state: YearTokenState; url?: string; message?: string; madeAt?: string };
@@ -85,9 +84,9 @@ done = False
 inbuf = b""
 def finish_token(tok):
     made = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(target) or ".", mode=0o700, exist_ok=True)
     tmp = "%s.%d" % (target, os.getpid())
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         json.dump({"token": tok.decode(), "madeAt": made}, f)
         f.write("\n")
     os.replace(tmp, target)
@@ -259,9 +258,9 @@ export class YearTokenMaker {
     // environment has no part in it, and mustn't be in the helper's.
     delete env.CLAUDE_CODE_OAUTH_TOKEN;
     const python = this.o.python ?? (fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3');
-    const target = path.join(account.configDir, TOKEN_FILE);
     let child: ChildProcess;
     try {
+      const target = getYearTokenPath(account.configDir);
       child = spawn(python, ['-I', '-c', HELPER, this.o.claudePath, target, String(this.o.codeWaitSecs ?? 30)], { env: env as NodeJS.ProcessEnv, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch (e) {
       this.end(s, 'failed', `Couldn't start python3 for setup-token: ${(e as Error).message}`);

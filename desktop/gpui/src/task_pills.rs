@@ -38,6 +38,62 @@ impl Pill {
             self.status.heading()
         )
     }
+
+    pub(crate) fn find_task_pill(id: &str, cx: &App) -> Option<Self> {
+        let app = cx
+            .try_global::<crate::open_gate::GateNotices>()?
+            .0
+            .upgrade()?;
+        let app = app.read(cx);
+        if !app.task_workspace_on() {
+            return None;
+        }
+        let t = app.task_for("", id)?;
+        Some(Self {
+            status: app.task_status(&t),
+            id: t.id,
+            number: t.number.into(),
+            title: t.title,
+            changes: String::new(),
+        })
+    }
+
+    fn contents(&self, cx: &App) -> impl IntoIterator<Item = AnyElement> {
+        [
+            match self.status {
+                Status::Doing => crate::spinner::TurningArc::new(12., style::status_progress(cx))
+                    .into_any_element(),
+                status => crate::project_tasks::status_icon(status, cx),
+            },
+            div().child(format!("#{}", self.number)).into_any_element(),
+            div()
+                .text_color(style::secondary_text(cx))
+                .child(task_mentions::short_title(&self.title))
+                .into_any_element(),
+        ]
+    }
+
+    pub(crate) fn face(&self, selected: bool, cx: &App) -> Div {
+        h_flex()
+            .flex_none()
+            .h(px(HEIGHT))
+            .px(px(5.))
+            .gap(px(4.))
+            .rounded(px(5.))
+            .bg(style::chip_fill(cx))
+            .when(selected, |d| d.border_1().border_color(style::accent(cx)))
+            .text_size(px(style::size::LABEL))
+            .line_height(px(16.))
+            .text_color(style::label_text(cx))
+            .whitespace_nowrap()
+            .children(self.contents(cx))
+    }
+}
+
+impl Render for Pill {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.face(false, cx)
+    }
 }
 
 /// 13 pt on a 16 pt line in a 20 pt pill, sitting on the reply's baseline.
@@ -55,30 +111,15 @@ pub(crate) fn pill(key: String, task: &Pill, cx: &App) -> impl IntoElement {
         format!("{label}\n{}", task.changes)
     };
     let id = task.id.clone();
-    let el = h_flex()
+    let el = task
+        .face(false, cx)
         .id(SharedString::from(key))
-        .flex_none()
         .mx(px(2.))
-        .h(px(HEIGHT))
-        .px(px(5.))
-        .gap(px(4.))
-        .rounded(px(5.))
-        .bg(style::chip_fill(cx))
         .hover(move |s| s.bg(hover))
-        .text_size(px(style::size::LABEL))
-        .line_height(px(16.))
-        .text_color(style::label_text(cx))
-        .whitespace_nowrap()
         .cursor_pointer()
         // Not the start of a selection in the text around it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(crate::project_tasks::status_icon(task.status, cx))
-        .child(format!("#{}", task.number))
-        .child(
-            div()
-                .text_color(style::secondary_text(cx))
-                .child(task_mentions::short_title(&task.title)),
-        );
+        .on_drag(task.clone(), |drag, _, _, cx| cx.new(|_| drag.clone()));
     crate::a11y::A11yRole::a11y_role(el.test_support(), Role::Button)
         .aria_label(label)
         .tip(tip)

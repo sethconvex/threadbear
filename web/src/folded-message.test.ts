@@ -28,3 +28,16 @@ test('schedules and other threads fold to their gist', () => {
   assert.equal(user('[Sent by the agent in the thread "T" (12345678)]\n\nHi.', 'phone'), undefined, 'typed on the phone');
   assert.equal(foldedMessage({ role: 'assistant', origin: 'schedule', text: '[Scheduled: "T", Every hour]\nHi.' }), undefined);
 });
+
+// Every app's copy runs the same cases (shared/cases/README.md).
+test('the shared folded-gist cases', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const file = JSON.parse(await readFile(new URL('../../shared/cases/folded-gist.json', import.meta.url), 'utf8')) as {
+    cases: { name: string; input: { origin?: string; text: string }; expect: string; differs?: Record<string, string> }[];
+  };
+  assert.ok(file.cases.length > 0);
+  for (const c of file.cases) {
+    if (c.differs?.web) continue;
+    assert.equal(foldedMessage({ role: 'user', ...c.input })?.gist, c.expect, c.name);
+  }
+});

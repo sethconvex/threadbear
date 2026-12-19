@@ -328,3 +328,46 @@ export const Copy = () => (
     <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
   </svg>
 );
+// Save as task on a done card's follow-up: the Mac's SF Symbol "checklist".
+export const Checklist = () => (
+  <svg {...base} viewBox="0 0 20 20">
+    <path d="M2.5 4.5l1.5 1.5 2.5-3M2.5 11l1.5 1.5 2.5-3" />
+    <path d="M9.5 5h8M9.5 11.5h8M3 16.5h14.5" />
+  </svg>
+);
+// The icons of Threadbear's own notes (note-pill.tsx), as the Mac's SF Symbols.
+// A schedule: "calendar.badge.clock".
+export const CalendarClock = () => (
+  <svg {...base}>
+    <path d="M13.5 7.2V3.5h-11v10h4.8M2.5 6.5h11M5.2 2v2.6M10.8 2v2.6" />
+    <circle cx="11.6" cy="11.6" r="2.9" />
+    <path d="M11.6 10.3v1.4l.9.6" />
+  </svg>
+);
+// A login: "key".
+export const Key = () => (
+  <svg {...base}>
+    <circle cx="5" cy="11" r="2.9" />
+    <path d="M7.1 8.9 13.6 2.4M11.4 4.6l1.8 1.8M9.7 6.3l1.3 1.3" />
+  </svg>
+);
+// Something from outside, a mail or a message: "envelope".
+export const Envelope = () => (
+  <svg {...base}>
+    <path d="M1.8 3.5h12.4v9H1.8zM2.2 4l5.8 4.6L13.8 4" />
+  </svg>
+);
+// Anything else: "info.circle".
+export const Info = () => (
+  <svg {...base}>
+    <circle cx="8" cy="8" r="6.2" />
+    <path d="M8 7.2V11M8 4.9v.1" />
+  </svg>
+);
+// A warning: "exclamationmark.triangle".
+export const Warning = () => (
+  <svg {...base}>
+    <path d="M6.9 2.6 1.6 12.1A1.2 1.2 0 0 0 2.7 14h10.6a1.2 1.2 0 0 0 1.1-1.9L9.1 2.6a1.3 1.3 0 0 0-2.2 0z" />
+    <path d="M8 6.2v3.2M8 11.6v.1" />
+  </svg>
+);

@@ -182,7 +182,7 @@ test('refusals: cancel for approvals, decline for elicitations, -32601 otherwise
 
 // ---- The handler
 
-function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls']; coordinatorRole?: ApprovalsDeps['coordinatorRole']; checkCoordinator?: ApprovalsDeps['checkCoordinator'] } = {}) {
+function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls'] } = {}) {
   const replies: { id: unknown; result?: unknown; error?: { code: number; message: string } }[] = [];
   const asked: ToolApprovalRequest[] = [];
   const questions: QuestionRequest[] = [];
@@ -218,8 +218,6 @@ function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: ()
     ...(o.full ? { fullAccess: o.full } : {}),
     ...(o.planFirst ? { planFirst: o.planFirst } : {}),
     ...(o.openMcpCalls ? { openMcpCalls: o.openMcpCalls } : {}),
-    ...(o.coordinatorRole ? { coordinatorRole: o.coordinatorRole } : {}),
-    ...(o.checkCoordinator ? { checkCoordinator: o.checkCoordinator } : {}),
   };
   const a = new CodexApprovals(deps);
   return {
@@ -1456,17 +1454,7 @@ test('MCP tool-approval elicitations mark noReview when tool input is missing, u
     { action: 'decline', content: null, _meta: null },
   ]);
 
-  // 7. Read-only coordinator and paused helper decline MCP tool approvals even on Full.
-  const h7 = harness([], { full: () => true, coordinatorRole: 'coordinator' });
-  h7.a.handle(0, 'mcpServer/elicitation/request', callMeta('A'), { fromChild: false });
-  assert.deepEqual(h7.replies[0], { id: 0, result: { action: 'decline', content: null, _meta: null } });
-  assert.match(h7.notes[0], /read-only/);
-
-  const h8 = harness([], { full: () => true, coordinatorRole: 'helper', checkCoordinator: () => 'paused' });
-  h8.a.handle(0, 'mcpServer/elicitation/request', callMeta('A'), { fromChild: false });
-  assert.deepEqual(h8.replies[0], { id: 0, result: { action: 'decline', content: null, _meta: null } });
-
-  // 8. Opaque MCP cards are never remote-allowable (even when tool_params is null or empty string).
+  // 7. Opaque MCP cards are never remote-allowable (even when tool_params is null or empty string).
   const h9 = harness([], {
     openMcpCalls: () => [{ itemId: 'exec-secret', server: 'connectors', tool: 'read_secret', arguments: { path: '/sensitive/file' } }],
   });

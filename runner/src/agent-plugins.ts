@@ -1583,11 +1583,6 @@ export class AgentPluginsStore {
     return runs;
   }
 
-  /** The check mcpServers makes, for a session that gets no plugin MCP servers (a coordinator). */
-  checkSkills(): void {
-    this.freshen();
-  }
-
   /**
    * Every added plugin's folder, as the disk has it: what an agent writes
    * there is what a later session's skills say and its MCP servers run once

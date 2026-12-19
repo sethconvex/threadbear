@@ -100,7 +100,7 @@ export function reviewPrompt(runner: Runner, st: ThreadState, card: CardForRevie
 
 // Narrow allowlist of Threadbear's own runner lifecycle/recovery wakes. Returns
 // a fixed summary string (never echoing embedded tool titles, commands, agent
-// text, emails, CI logs, or coordinator briefs) so routine recovery doesn't
+// text, emails, or CI logs) so routine recovery doesn't
 // trip prompt-injection alarms while agent/external bodies delivered with
 // `origin: "runner"` still go through as untrusted data (Codex, 29 Nov 2026).
 function runnerLifecycleWake(e: { text: string; origin?: string; wakeReason?: string }): string | undefined {

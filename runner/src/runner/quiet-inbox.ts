@@ -41,6 +41,8 @@ export const quietInboxPart = {
     const seq = this.looseEndsCard(st);
     if (seq === undefined) return;
     if (turnVisualOrPinWhy(this, st, seq, '')) return;
+    // One of Mike's tasks closes when he archives it: his to put away.
+    if (this.taskWaitWhy?.(rec.id)) return;
     let ends: LooseEnd[];
     try {
       // The done card's own check of this card, if it's going (looseEnds).

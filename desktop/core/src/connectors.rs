@@ -71,6 +71,67 @@ impl ConnectorService {
     }
 }
 
+/// One page for all accounts. Names and service IDs can repeat across hosts.
+/// Only suppress a gateway row if the same host also reported that ID via
+/// connectors.shared, where sign-in goes through the runner.
+#[derive(Default)]
+pub struct ConnectorList<'a> {
+    pub gateway: Vec<&'a ConnectorService>,
+    pub active: Vec<ConnectorService>,
+    pub available: Vec<ConnectorService>,
+    pub remote: Option<&'a str>,
+}
+
+impl<'a> ConnectorList<'a> {
+    pub fn new(status: Option<&'a ConnectorsStatus>, shared: Option<&'a Value>) -> Self {
+        let mut page = Self::default();
+        if let Some(shared) = shared {
+            let remote = shared["state"] == "remote";
+            if remote {
+                page.remote = Some(shared["origin"].as_str().unwrap_or_default());
+            }
+            for row in shared["services"].as_array().into_iter().flatten() {
+                if let Some(service) = ConnectorService::decode(row) {
+                    if row["enabled"] == true {
+                        page.active.push(service);
+                    } else if !remote && shared["managed"] != true {
+                        page.available.push(service);
+                    }
+                }
+            }
+        }
+        if let Some(gateway) = status.filter(|s| s.state == "ok") {
+            let same = shared
+                .filter(|s| s["state"] == "running" || s["state"] == "remote")
+                .and_then(|s| s["origin"].as_str())
+                .zip(gateway.url.as_deref())
+                .is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && a.trim_end_matches('/')
+                            .eq_ignore_ascii_case(b.trim_end_matches('/'))
+                });
+            page.gateway = gateway
+                .services
+                .iter()
+                .filter(|s| !same || !page.active.iter().any(|a| a.id == s.id))
+                .collect();
+        }
+        page
+    }
+
+    pub fn needs_you_line(&self) -> Option<String> {
+        sign_in_line(
+            self.gateway
+                .iter()
+                .copied()
+                .chain(&self.active)
+                .filter(|s| s.state == "signed_out")
+                .map(|s| s.title.as_str())
+                .collect(),
+        )
+    }
+}
+
 /// The services that need Mike to sign in again.
 pub fn signed_out(s: Option<&ConnectorsStatus>) -> Vec<&ConnectorService> {
     s.filter(|s| s.state == "ok").map_or_else(Vec::new, |s| {
@@ -103,7 +164,10 @@ pub fn quiet(s: Option<&ConnectorsStatus>) -> bool {
 /// Notion need signing in". None while nothing is signed out. The Settings
 /// gear's tooltip says it under "Settings" while its dot is on (rails.rs).
 pub fn needs_you_line(s: Option<&ConnectorsStatus>) -> Option<String> {
-    let out: Vec<&str> = signed_out(s).iter().map(|x| x.title.as_str()).collect();
+    sign_in_line(signed_out(s).iter().map(|x| x.title.as_str()).collect())
+}
+
+fn sign_in_line(out: Vec<&str>) -> Option<String> {
     (!out.is_empty()).then(|| {
         format!(
             "{}{}",
@@ -188,7 +252,11 @@ pub fn empty_line(s: Option<&ConnectorsStatus>) -> Option<String> {
 /// The gateway's machine, as its owner calls it: "bruce" for
 /// bruce.example.ts.net.
 pub fn host(s: Option<&ConnectorsStatus>) -> Option<String> {
-    let (_, authority) = web_parts(s?.url.as_deref()?)?;
+    host_name(s?.url.as_deref()?)
+}
+
+pub fn host_name(url: &str) -> Option<String> {
+    let (_, authority) = web_parts(url)?;
     let host = host_of(authority);
     if host.is_empty() {
         return None;
@@ -269,6 +337,7 @@ pub fn state_line(service: &ConnectorService) -> String {
         "connecting" => "Connecting".to_owned(),
         "error" => "Not working".to_owned(),
         "disabled" => "Turned off".to_owned(),
+        "needs_setup" => "Needs setup".to_owned(),
         other => {
             let words = other.replace('_', " ");
             let mut chars = words.chars();
@@ -325,6 +394,40 @@ mod tests {
                 { "title": "No id" },
             ]}),
         )
+    }
+
+    #[test]
+    fn only_the_same_service_at_the_same_origin_is_one_account() {
+        let gateway = mock();
+        let mut shared = json!({"state":"remote", "origin":"https://mac-mini.example.ts.net:8443/", "services":[
+            {"id":"sentry", "title":"Sentry", "enabled":true, "state":"connected"},
+            {"id":"another", "title":"Sentry", "enabled":true, "state":"signed_out"},
+            {"id":"other", "title":"Unused", "enabled":false},
+        ]});
+        let merged = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(merged.gateway.len(), 2);
+        assert_eq!(merged.active.len(), 2);
+        assert!(merged.available.is_empty());
+        assert_eq!(
+            merged.needs_you_line().as_deref(),
+            Some("Sentry needs signing in")
+        );
+        shared["origin"] = json!("https://mac-mini.example.ts.net:8444");
+        assert_eq!(
+            ConnectorList::new(Some(&gateway), Some(&shared))
+                .gateway
+                .len(),
+            3
+        );
+        shared["state"] = json!("running");
+        let local = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(local.gateway.len(), 3);
+        assert_eq!(local.available.len(), 1);
+        shared["origin"] = json!("https://mac-mini.example.ts.net:8443");
+        let hosted = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(hosted.gateway.len(), 2);
+        assert_eq!(hosted.available.len(), 1);
+        assert_eq!(hosted.remote, None);
     }
 
     #[test]

@@ -26,7 +26,7 @@ extension PhoneMessage {
         let found = "Its check found this:"
         if let at = body.range(of: found, options: .backwards) {
             if let line = FoldedMessage.firstLine(FoldedMessage.words(String(body[at.upperBound...]))) {
-                return FoldedMessage.clip(line)
+                return FoldedMessage.clip(FoldedMessage.foundWords(line))
             }
             return FoldedMessage.firstSentence(String(body[..<at.lowerBound]))
         }
@@ -41,6 +41,19 @@ public enum FoldedMessage {
     /// (`TranscriptModel::opening_message` on the Mac).
     public static func openingSeq(_ messages: [PhoneMessage], atStart: Bool) -> Int? {
         atStart ? messages.first { $0.role == .user }?.seq : nil
+    }
+
+    /// A check's line as words: a check that prints tab-separated fields
+    /// after its words ("PR #65178 changed: OPEN\t2\t2\t893d05f9…") keeps
+    /// only the words, as the fields drew as wide gaps and a commit's whole
+    /// hash on the folded line (Mike, 18 Dec 2026); the whole output is in
+    /// the opened message. Runs of spaces close up too (`found_words`).
+    static func foundWords(_ line: String) -> String {
+        var words = Substring(line)
+        if let tab = line.firstIndex(of: "\t"), !line[..<tab].trimmingCharacters(in: .whitespaces).isEmpty {
+            words = line[..<tab]
+        }
+        return words.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     /// Its first line of words, up to the first full stop, question or

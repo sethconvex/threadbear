@@ -338,8 +338,6 @@ export type ApprovalsDeps = {
   // A file change below Full access that made a folder writable for the
   // rest of the session (its grantRoot) was accepted.
   grantedRoot?(): void;
-  coordinatorRole?: 'coordinator' | 'helper';
-  checkCoordinator?(method: string, input: Record<string, unknown>): string | undefined;
 };
 
 export type TrackedFileChange = { changes: unknown[]; version: number; valid: boolean; turnId?: string };
@@ -374,18 +372,6 @@ export class CodexApprovals {
   // this session with no itemId (there's no tool row for it here).
   handle(id: RequestId, method: string, params: unknown, o: { fromChild: boolean }): void {
     const p = (params ?? {}) as Record<string, unknown>;
-    const writeReq = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval' || method === 'item/permissions/requestApproval' || method === 'execCommandApproval' || method === 'applyPatchApproval';
-    if (this.deps.coordinatorRole === 'coordinator' && writeReq) {
-      this.deps.note('The project coordinator stays read-only. Delegate implementation to a helper with the coordinator tool.');
-      const r = refusal(method);
-      if ('result' in r) return this.deps.reply(id, r.result);
-      return this.deps.replyError(id, r.error.code, r.error.message);
-    }
-    if (writeReq && this.deps.checkCoordinator?.(method, p)) {
-      const r = refusal(method);
-      if ('result' in r) return this.deps.reply(id, r.result);
-      return this.deps.replyError(id, r.error.code, r.error.message);
-    }
     switch (method) {
       case 'item/commandExecution/requestApproval':
         return this.command(id, p as CommandExecutionRequestApprovalParams, o.fromChild);
@@ -798,15 +784,6 @@ export class CodexApprovals {
       opaque = true;
     }
 
-    if (this.deps.coordinatorRole === 'coordinator') {
-      this.deps.note('The project coordinator stays read-only. Delegate implementation to a helper with the coordinator tool.');
-      this.deps.reply(id, { action: 'decline', content: null, _meta: null });
-      return;
-    }
-    if (this.deps.checkCoordinator?.(name, rawInput ?? {})) {
-      this.deps.reply(id, { action: 'decline', content: null, _meta: null });
-      return;
-    }
     if (this.deps.fullAccess?.()) {
       this.deps.reply(id, { action: 'accept', content: {}, _meta: null });
       return;

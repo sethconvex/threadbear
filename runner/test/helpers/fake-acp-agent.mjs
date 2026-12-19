@@ -131,11 +131,11 @@ function grokPlugin(cwd) {
 }
 
 // Grok reports the hooks it ran for an event, by name.
-function reportHooks(sessionId, event, plugin) {
+function reportHooks(sessionId, event, plugin, promptId) {
   const runs = [{ name: 'global/settings:x[0].hooks[0]', status: { status: 'success' } }];
   const key = event === 'user_prompt_submit' ? 'UserPromptSubmit' : 'PreToolUse';
   if (plugin?.hooks[key]?.length) runs.push({ name: `plugin/${plugin.name}/hooks:${event}[0].hooks[0]`, status: { status: 'success' } });
-  send({ method: '_x.ai/session_notification', params: { sessionId, update: { sessionUpdate: 'hook_execution', event_name: event, runs } } });
+  send({ method: '_x.ai/session_notification', params: { sessionId, update: { sessionUpdate: 'hook_execution', event_name: event, runs, prompt_id: promptId } } });
 }
 
 // Grok's PreToolUse hooks from --plugin-dir: the first deny wins, then ask.
@@ -206,7 +206,7 @@ const GROK_OUT_OF_BALANCE = {
 };
 
 async function grokPrompt(id, p, s, word, rest) {
-  reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd));
+  if (word !== 'no-submit') reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd));
   if (word === 'broke') {
     const note = (update) => send({ method: '_x.ai/session_notification', params: { sessionId: p.sessionId, update } });
     note(GROK_OUT_OF_BALANCE.retry);
@@ -223,6 +223,19 @@ async function grokPrompt(id, p, s, word, rest) {
   else if (word === 'read') rejected = await grokTool(p.sessionId, s.cwd, 'read', `Read \`${rest[0]}\``, 'read_file', { target_file: rest[0] }, () => log({ read: rest[0] }));
   else if (word === 'mcp') rejected = await grokTool(p.sessionId, s.cwd, 'other', rest[0], 'use_tool', { tool_name: rest[0], tool_input: {} }, () => log({ mcp: rest[0] }));
   update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'done' } });
+  // Grok can wake to handle a completed command while the client is idle.
+  if (word === 'grok-wake') {
+    process.stdout.cork(); // result and wake in the same stdout write
+    send({ id, result: { stopReason: 'end_turn' } });
+    const promptId = 'task-completed-123';
+    reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd), promptId);
+    update(p.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'wake started' } });
+    process.stdout.uncork();
+    await waitWakeGate('finish-task');
+    update(p.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'wake finished' } });
+    send({ method: '_x.ai/session_notification', params: { sessionId: p.sessionId, update: { sessionUpdate: 'turn_completed', prompt_id: promptId } } });
+    return;
+  }
   // A rejected call ends Grok's turn, as the real one does.
   send({ id, result: { stopReason: rejected ? 'cancelled' : 'end_turn' } });
 }

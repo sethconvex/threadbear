@@ -9,7 +9,7 @@
 // names the tool that can ask. Refusing by default is the point: a method
 // that's added later is closed until someone decides it's safe here.
 import type { PermissionMode } from './protocol.ts';
-import { AGENT_MESSAGE_PREFIX, ErrorCode, RpcError, sentByAgent } from './protocol.ts';
+import { ErrorCode, RpcError, sentByAgent } from './protocol.ts';
 import { above, MODE_NAMES, raises, scheduleModes, type Authority } from './threadbear-mcp.ts';
 import { ceilingMode } from './runner/ceiling.ts';
 import { leavesPlan, PLAN_EXIT_REFUSED } from './access.ts';
@@ -47,8 +47,6 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'remoteThreads.list',
   'projects.list',
   'projects.get',
-  'coordinators.list',
-  'coordinators.get',
   'instructions.get',
   'librarian.status',
   'settings.get',
@@ -58,6 +56,7 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'upstream.status',
   'clis.list',
   'connectors.status',
+  'connectors.serviceStatus',
   'plugins.list',
   'usage.stats',
   'media.import',
@@ -72,7 +71,6 @@ export type CallerGateDeps = {
     has(threadId: string): boolean;
     get(threadId: string): ThreadLike;
     accessOf(threadId: string): PermissionMode;
-    coordinators?: { rpcRefusal(threadId: string, method: string, p: Params): string | undefined; projectForThread?(threadId: string): string | undefined };
   };
   // Threads a draining runner still has (rpc.ts's RemoteThreads).
   remote?: { owns(threadId: string): boolean; authorityMode?(threadId: string): PermissionMode; summaries(include: ('inbox' | 'snoozed' | 'archived')[]): (ThreadLike & { id: string })[] };
@@ -94,12 +92,6 @@ export const OUTSIDE_KEY_REFUSED = "This thread read something from outside (an 
 function str(p: Params, k: string): string | undefined {
   return typeof p[k] === 'string' ? (p[k] as string) : undefined;
 }
-
-const USER_COORDINATOR_ACTIONS = new Set([
-  'coordinators.pause', 'coordinators.answer', 'coordinators.closeLoop', 'coordinators.reopenLoop', 'coordinators.replyLoop',
-  'coordinators.addWorkItem', 'coordinators.updateWorkItem', 'coordinators.removeWorkItem', 'coordinators.answerDecision',
-  'coordinators.postponeTask', 'coordinators.markTaskDone', 'coordinators.closeTask', 'coordinators.reopenTask', 'coordinators.addToCoordinator',
-]);
 
 export class CallerGate {
   private deps: CallerGateDeps;
@@ -166,16 +158,6 @@ export class CallerGate {
     if (method === 'artifacts.data' || method === 'artifacts.watchData') throw new RpcError(ErrorCode.notAllowed, 'Open the page\'s Data view in Threadbear.');
     if (method === 'artifacts.accessRequests' || method === 'artifacts.resolveAccessRequest') throw new RpcError(ErrorCode.notAllowed, 'Page access requests are answered in Threadbear.');
     if (method === 'artifacts.list' || method === 'artifacts.preview' || method === 'artifacts.recordOpen' || method === 'artifacts.forget') throw new RpcError(ErrorCode.notAllowed, 'The Live pages list is kept in Threadbear.');
-    // Pausing a coordinator and answering its helpers' questions are the
-    // user's, from the project home. Starting one and handing it a charter
-    // and to-dos is open to an ordinary thread on Full access (below it,
-    // update_project's coordinator option asks on a card), never to a
-    // coordinator or its helpers (rpcRefusal, next).
-    if (USER_COORDINATOR_ACTIONS.has(method)) throw new RpcError(ErrorCode.notAllowed, "This coordinator action is the user's to do from the project home.");
-    const coordinatorRefusal = this.deps.runner.coordinators?.rpcRefusal(threadId, method, p);
-    if (coordinatorRefusal) throw new RpcError(ErrorCode.notAllowed, coordinatorRefusal);
-    // Whoever hands it work is named to the coordinator as this thread, never what the call says.
-    if (method === 'coordinators.start' || method === 'coordinators.addTask' || method === 'coordinators.update') p = { ...p, fromThread: threadId };
     const known = this.authority(threadId);
     // Any agent's move, Full's too: it never starts a turn by itself
     // (Runner.update's carry-on after a limit is Mike's pick from the menu).
@@ -217,6 +199,10 @@ export class CallerGate {
     // Sharing this Mac's logins puts its tokens on another machine: only the
     // user's switch in Settings > Runners, Full access or not.
     if (method === 'runners.shareLogins') throw new RpcError(ErrorCode.notAllowed, "Sharing this Mac's logins with another runner is the user's to do: Use this Mac's Claude logins in the app's Settings > Runners.");
+    // Which computers get this Mac's memory (memory-access.ts) decides
+    // where the user's rules and notes are copied: only the user's switch
+    // in Settings > Runners, Full access or not.
+    if (method === 'runners.setMemoryAccess') throw new RpcError(ErrorCode.notAllowed, "Choosing which computers get this Mac's memory is the user's to do: Get this Mac's memory in the app's Settings > Runners.");
     // A runner's screen (screen.ts) shows and drives that Mac, and its
     // sign-in opens it: only the user's switch and buttons in the Runners
     // panel, Full access or not.
@@ -227,6 +213,10 @@ export class CallerGate {
       throw new RpcError(ErrorCode.notAllowed, "Approving or dismissing Memory Vault rule proposals is the user's to do from the Memory panel in the app.");
     }
     if (method === 'connectors.configure' || method === 'connectors.shared') throw new RpcError(ErrorCode.notAllowed, 'Manage shared connections from Settings › Connectors.');
+    // A service's own app keys, from a setup thread's ask_secret answers
+    // (shared-connectors.ts saveClient): the runner says it's a thread's
+    // call, so no thread can swap the app behind a signed-in service.
+    if (method === 'connectors.saveClient') p = { ...p, byThread: threadId };
     // Adding, trusting, enabling, reloading or removing Agent Plugins runs
     // MCP servers and links skills across harnesses: strictly the user's click
     // in Settings > Plugins, Full access or not.
@@ -273,14 +263,6 @@ export class CallerGate {
       const { origin: _o, wakeReason: _w, answers: _a, askViews: _v, notOwner: _n, outside: given, ...rest } = p;
       p = { ...rest, notOwner: true, ...(typeof given === 'string' && given ? { outside: given.slice(0, 40) } : {}) };
     }
-    const coordinatorInput = (input: Params): Params => {
-      const target = str(input, 'threadId');
-      if (!target || !this.deps.runner.coordinators?.projectForThread?.(target)) return input;
-      const { answers: _answers, ...rest } = input;
-      if (typeof input.text !== 'string' || !input.text) return rest;
-      const title = this.deps.runner.has(threadId) ? this.deps.runner.get(threadId).title.replace(/\s+/g, ' ').trim() : 'Agent';
-      return { ...rest, text: `${AGENT_MESSAGE_PREFIX}"${title}" (${threadId.slice(0, 8)})]\n\n${input.text}` };
-    };
     // A thread can only ask the runner to land its own worktree, never another's.
     if (method === 'threads.land' && str(p, 'threadId') !== threadId) {
       throw new RpcError(ErrorCode.notAllowed, "A thread can only ask to land its own worktree.");
@@ -291,7 +273,7 @@ export class CallerGate {
     // shell command can't hold a card open.
     if (GATED_READS.has(method)) return p;
     if (this.heldByOutside(threadId)) throw new RpcError(ErrorCode.notAllowed, OUTSIDE_KEY_REFUSED);
-    if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
+    if (known?.mode === 'full') return p;
     if (!known) throw new RpcError(ErrorCode.notAllowed, "This thread isn't one the runner knows now, so it can only read. Ask the user to do it in the app.");
     const caller = known;
     const who = `This thread is on ${MODE_NAMES[caller.mode]}`;
@@ -340,9 +322,9 @@ export class CallerGate {
         // Raised above what this thread could reach while it waits in the
         // queue, it's held as it leaves (runner/ceiling.ts).
         // To itself: its own words, as far as it reaches now.
-        if (!id || id === threadId) return takeImages(coordinatorInput({ ...rest, ceiling: ceilingMode(caller.mode) }));
+        if (!id || id === threadId) return takeImages({ ...rest, ceiling: ceilingMode(caller.mode) });
         const to = this.targetAccess(id).mode;
-        return takeImages(coordinatorInput({ ...rest, ceiling: ceilingMode(raises(to, caller.mode) ? to : caller.mode) }));
+        return takeImages({ ...rest, ceiling: ceilingMode(raises(to, caller.mode) ? to : caller.mode) });
       }
       case 'threads.interrupt': {
         const id = str(p, 'threadId');
@@ -371,6 +353,12 @@ export class CallerGate {
         if (str(p, 'threadId') !== threadId) throw needs("landing another thread's worktree"); // mutate: skip(early-exit) another thread's landing was refused above, for every caller, before the reads
         return p;
       }
+      // Auto may: the runner takes keys only from ask_secret's answers, for
+      // a built-in service that needs its own app (shared-connectors.ts).
+      case 'connectors.saveClient': {
+        if (caller.mode !== 'auto') throw needs("saving a connection's app keys");
+        return p;
+      }
       case 'schedules.create':
         return this.scheduleCreate(threadId, caller, p, needs);
       case 'schedules.update':
@@ -379,10 +367,6 @@ export class CallerGate {
         return this.scheduleRun(caller, p, needs);
       case 'schedules.delete':
         return this.scheduleDelete(caller, p, needs);
-      case 'coordinators.start':
-      case 'coordinators.addTask':
-      case 'coordinators.update':
-        throw needs("starting or changing a project's coordinator", 'update_project');
       default:
         throw needs(`calling ${method}`);
     }

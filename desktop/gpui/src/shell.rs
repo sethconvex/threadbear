@@ -839,13 +839,8 @@ impl Threadbear {
         if !Self::is_pane_section(panel) {
             return true;
         }
-        // An ordinary project page has only its folders' panels. A
-        // coordinator home has a real thread and its living Highlights.
-        let project_page = self.projects.open.is_some()
-            && self
-                .open_project()
-                .and_then(|p| self.coordinator_for_project(&p.id))
-                .is_none();
+        // A project page has only its folders' panels.
+        let project_page = self.projects.open.is_some();
         let Some(thread) = self.pane_thread() else {
             return !project_page;
         };
@@ -1321,7 +1316,11 @@ impl Threadbear {
                     .map(|pane| pane.read(cx).composer.clone())
                     .or_else(|| self.composer(cx));
                 if let Some(composer) = composer {
-                    composer.update(cx, |c, cx| c.attach_images(window, cx));
+                    // The picker reads this app's SVG preference. Let the
+                    // command release its mutable borrow of Threadbear first.
+                    window.defer(cx, move |window, cx| {
+                        composer.update(cx, |c, cx| c.attach_images(window, cx));
+                    });
                 }
             }
             Command::ToggleFrameRate => self.toggle_frame_rate(window, cx),
@@ -1352,7 +1351,7 @@ impl Threadbear {
             Command::HideOthers => cx.hide_other_apps(),
             Command::ShowAll => cx.unhide_other_apps(),
             Command::Minimize => window.minimize_window(),
-            Command::Zoom => window.zoom_window(),
+            Command::Zoom => threadbear_dock::platform::toggle_zoom(window, cx),
             Command::BringAllToFront => crate::window_menu::bring_all_to_front(cx),
             Command::Close => crate::window_menu::close_window(window, cx),
         }
@@ -1398,12 +1397,6 @@ impl Threadbear {
         if let Some(t) = self.threads.get(id) {
             let section = if t.is_archived() {
                 Some("archived")
-            } else if t.is_coordinator() {
-                let asleep = match t.wait_state() {
-                    Some(state) => threadbear_core::inbox::wait_section(state) == "hibernating",
-                    None => t.snoozed(crate::now_ms()) && !t.waiting_on_work(),
-                };
-                asleep.then_some("hibernating")
             } else if t.is_starred() {
                 None
             } else if t.snoozed(crate::now_ms()) && t.waiting_on_work() {
@@ -1629,20 +1622,13 @@ impl Threadbear {
             match &place.project_subview {
                 crate::projects::ProjectSubView::Tasks(Some(list)) => {
                     self.tasks.list_filter.insert(pid.clone(), list.clone());
-                    self.coordinators.tab = crate::coordinators::Tab::Tasks;
                 }
                 crate::projects::ProjectSubView::Tasks(None) => {
                     self.tasks.list_filter.remove(pid);
-                    self.coordinators.tab = crate::coordinators::Tab::Tasks;
                 }
-                crate::projects::ProjectSubView::Threads => {
-                    self.coordinators.tab = crate::coordinators::Tab::Threads;
-                }
-                crate::projects::ProjectSubView::Home => {
-                    self.coordinators.tab = crate::coordinators::Tab::Conversation;
-                }
-                crate::projects::ProjectSubView::PullRequests
-                | crate::projects::ProjectSubView::Brief => {}
+                crate::projects::ProjectSubView::Threads
+                | crate::projects::ProjectSubView::Home
+                | crate::projects::ProjectSubView::PullRequests => {}
             }
             place.project_subview
         } else {
@@ -1673,7 +1659,6 @@ impl Threadbear {
                 crate::projects::ProjectSubView::Tasks(None) => {
                     format!("{} · Tasks", project.title)
                 }
-                crate::projects::ProjectSubView::Brief => format!("{} · Brief", project.title),
             });
         }
         // A page is named for itself; otherwise the thread, or the new-thread page.
@@ -2853,29 +2838,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if section == HIGHLIGHTS {
-            if let Some(project) = self.open_project().cloned() {
-                if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
-                    let previewing = self
-                        .side
-                        .read(cx)
-                        .previews
-                        .get(&coordinator.thread_id)
-                        .is_some_and(|preview| preview.from == section);
-                    if !previewing {
-                        self.side.update(cx, |side, _| {
-                            side.drawn.insert(section.to_owned(), "project".to_owned());
-                        });
-                        return self.render_coordinator_document(
-                            &project,
-                            &coordinator,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-            }
-        }
         let side = self.side.clone();
         let view = self
             .side_views

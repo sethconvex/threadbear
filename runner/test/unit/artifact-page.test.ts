@@ -126,6 +126,13 @@ test('artifact viewer streams stop cleanly on a reader cancellation', async () =
 });
 
 type Listener = (event: Record<string, unknown>) => void;
+// EventTarget's own methods, which the frame bridge borrows, on a fake window's.
+type Target = { addEventListener(t: string, f: Listener): void; removeEventListener(t: string, f: Listener): void };
+const fakeEventTarget = { prototype: {
+  addEventListener(this: Target, t: string, f: Listener) { this.addEventListener(t, f); },
+  removeEventListener(this: Target, t: string, f: Listener) { this.removeEventListener(t, f); },
+  dispatchEvent() { return true; },
+} };
 function fakeWindow<T extends object>(extra: T) {
   const listeners = new Map<string, Listener[]>();
   return {
@@ -188,7 +195,7 @@ async function artifactInBrowser(href: string, data?: ArtifactDataConfig, html =
     parts: [...page.matchAll(/parts.push\("([^"]+)"\)/g)].map((m) => m[1]),
     TextDecoder, atob, Uint8Array, URL, URLSearchParams,
   });
-  const frame = fakeWindow({ parent, location: inner.location, history: inner.history, URL, Element: class {}, HTMLFormElement: class {}, window: {} });
+  const frame = fakeWindow({ parent, location: inner.location, history: inner.history, URL: class extends URL {}, Element: class {}, HTMLFormElement: class {}, HTMLAnchorElement: class {}, HTMLAreaElement: class {}, EventTarget: fakeEventTarget, Event: class {}, Blob, TextEncoder, TextDecoder, window: {} });
   runInNewContext(finish, viewer);
   // The frame parses its srcdoc: the bridge's script runs before anything authored.
   assert.match(iframe.srcdoc, /^<base href="about:srcdoc"><meta http-equiv="Content-Security-Policy" content="connect-src 'none'"><script>/);
@@ -285,8 +292,8 @@ test('outside links still reach the Open link bar under the about:srcdoc base', 
     const click = (raw: string) => {
       let prevented = false;
       // Under the base a.href can't resolve a relative link, so the bridge must not use it.
-      const anchor = { href: raw.startsWith('#') ? 'about:srcdoc' + raw : raw, getAttribute: () => raw };
-      at.frame.dispatch('click', { target: { closest: () => anchor }, preventDefault() { prevented = true; } });
+      const anchor = { href: raw.startsWith('#') ? 'about:srcdoc' + raw : raw, getAttribute: () => raw, hasAttribute: () => false };
+      at.frame.dispatch('click', { target: { closest: () => anchor }, composedPath: () => [anchor], preventDefault() { prevented = true; } });
       at.flush();
       const shown = at.element('destination').textContent;
       at.element('link').hidden = true;

@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use threadbear_core::juice;
 use threadbear_core::shortcuts::ShortcutCommand;
+use threadbear_core::task_badge::Tone;
 use threadbear_core::updates::NextVersion;
 
 /// The left bar's width: room for a name under each icon (set when the
@@ -72,7 +73,13 @@ pub(crate) struct RailButton {
     /// Drawn instead of `symbol`: a patch panel's own icon and origin badge.
     pub(crate) face: Option<AnyElement>,
     pub(crate) tip: String,
+    /// What a screen reader (and automation) calls it, when the tip says
+    /// more than its name: Tasks' tip carries its counts.
+    pub(crate) aria: Option<String>,
     pub(crate) badge: Option<usize>,
+    /// The count's colour, for Tasks' (`task_badge.rs`). None is the
+    /// rail's usual grey outline.
+    pub(crate) tone: Option<Tone>,
     pub(crate) dot: bool,
     pub(crate) quiet_dot: bool,
     /// Small accent blue star in the bottom-right corner when something inside
@@ -101,7 +108,9 @@ impl RailButton {
             label: None,
             face: None,
             tip: title.into(),
+            aria: None,
             badge: None,
+            tone: None,
             dot: false,
             quiet_dot: false,
             star: false,
@@ -373,8 +382,8 @@ fn rail_button(
         secondary
     };
     let color = if button.active { fg } else { secondary };
-    let (tip_text, label): (SharedString, SharedString) =
-        (button.tip.clone().into(), button.tip.into());
+    let label: SharedString = button.aria.unwrap_or_else(|| button.tip.clone()).into();
+    let tip_text: SharedString = button.tip.into();
     let tip_for_tooltip = tip_text;
     let badge_key = button.id.clone();
     let tapped = button.id.clone();
@@ -438,7 +447,8 @@ fn rail_button(
             Toggled::False
         })
         .aria_label(label)
-        .tip(tip_for_tooltip)
+        // None while its own popover is open, which the tip would cover.
+        .when(!tip_for_tooltip.is_empty(), |s| s.tip(tip_for_tooltip))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             if !cx.reduce_motion() {
                 TAPS.with(|t| t.borrow_mut().insert(tapped.clone(), Instant::now()));
@@ -474,6 +484,20 @@ fn rail_button(
                     .into_any_element()
             },
         );
+        // Amber and red fill the pill, ringed in the bar's colour to cut it
+        // from the icon; grey keeps the outline.
+        let (fill, ring, ink) = match button.tone {
+            Some(tone @ (Tone::Amber | Tone::Red)) => (
+                crate::task_badge::tone_color(tone, cx),
+                background,
+                if tone == Tone::Red {
+                    gpui_kit::white()
+                } else {
+                    gpui_kit::black()
+                },
+            ),
+            _ => (background, separator, secondary),
+        };
         let pill = div()
             .absolute()
             .top(px(-2.))
@@ -485,12 +509,12 @@ fn rail_button(
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(background)
+            .bg(fill)
             .border_1()
-            .border_color(separator)
+            .border_color(ring)
             .text_size(px(9.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(secondary)
+            .text_color(ink)
             .child(text);
         icon = match badge_pop {
             // Turning up: it grows from a fifth of its size about its middle,
@@ -593,9 +617,9 @@ impl Threadbear {
             .w_full()
             .flex_none()
             .h(px(crate::header::HEADER_HEIGHT))
-            .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+            .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                 if e.click_count == 2 {
-                    window.zoom_window();
+                    threadbear_dock::platform::toggle_zoom(window, cx);
                 } else {
                     window.start_window_move();
                 }
@@ -614,7 +638,7 @@ impl Threadbear {
     }
 
     /// Give the sidebar focus so Escape goes back to the inbox.
-    fn show_activity_page(
+    pub(crate) fn show_activity_page(
         &mut self,
         mode: SidebarMode,
         window: &mut Window,
@@ -677,15 +701,16 @@ impl Threadbear {
                 "Tasks",
                 mode == SidebarMode::Tasks,
             );
-            button.dot = self.has_unread_tasks();
-            views.push(rail_button(
+            self.dress_tasks_button(&mut button);
+            let tasks = rail_button(
                 button,
                 |this, window, cx| {
                     this.reveal_ready_tasks();
                     this.show_activity_page(SidebarMode::Tasks, window, cx)
                 },
                 cx,
-            ));
+            );
+            views.push(self.with_task_badge_popover(tasks, cx));
         }
         if self.schedules_supported {
             let mut button = view_button(
@@ -901,8 +926,7 @@ impl Threadbear {
         ));
         // The gear has the accent dot while a Connectors service needs
         // signing in, says which under its name, and opens Settings there.
-        let connectors_need =
-            threadbear_core::connectors::needs_you_line(self.connectors_panel.status.as_ref());
+        let connectors_need = self.connectors_panel.sign_in.clone();
         let mut button = RailButton::new("rail-settings", "gearshape", "Settings", false)
             .named("Settings", names);
         button.tip = self.shortcut_tip("Settings", ShortcutCommand::Settings);
@@ -1154,7 +1178,8 @@ impl Threadbear {
             json!({ "title": "Threads", "badge": self.inbox_count(cx), "active": mode == SidebarMode::Inbox }),
         ];
         if self.task_workspace_on() {
-            activity.push(json!({"title":"Tasks","active":mode==SidebarMode::Tasks,"dot":self.has_unread_tasks()}));
+            let badge = self.task_badge_summary(&self.task_badge_rules());
+            activity.push(json!({"title":"Tasks","active":mode==SidebarMode::Tasks,"dot":self.has_unread_tasks(),"badge":badge.total,"tone":badge.tone}));
         }
         if self.schedules_supported {
             activity.push(json!({ "title": "Scheduled", "badge": self.scheduled.active_count(), "active": mode == SidebarMode::Scheduled }));
@@ -1180,7 +1205,7 @@ impl Threadbear {
         // The foot's panels, with their dots: `dot` the accent, `quietDot` the grey.
         activity.push(json!({ "title": "Updates", "dot": self.updates_dot(), "quietDot": self.updates_quiet_dot(), "nextVersion": format!("{:?}", self.next_version()).to_lowercase(), "active": self.activity_panel_showing(shell::UPDATES, cx) }));
         // The gear, whose dot is a Connectors service that needs signing in.
-        activity.push(json!({ "title": "Settings", "dot": threadbear_core::connectors::needs_you(self.connectors_panel.status.as_ref()), "quietDot": false, "active": false }));
+        activity.push(json!({ "title": "Settings", "dot": self.connectors_panel.sign_in.is_some(), "quietDot": false, "active": false }));
         let mut right = vec![];
         if let Some(thread) = self.pane_thread() {
             let project_page = self.projects.open.is_some();

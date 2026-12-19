@@ -20,20 +20,15 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
   return <TaskList token={token} runnerId={runnerId} projectId={projectId} threads={threads} live={live} />;
 }
 
-type Workspace = { selected?: string; select: (id: string) => void; labels: (task: ProjectTask) => string };
-
-export function TaskList({ token, runnerId, projectId, threads, live, workspace }: { token: string; runnerId: string; projectId: string; threads: Row[]; live?: ProjectTask[]; workspace?: Workspace }) {
-  const setState = useMutation(api.phone.setTaskState);
+function TaskList({ token, runnerId, projectId, threads, live }: { token: string; runnerId: string; projectId: string; threads: Row[]; live?: ProjectTask[] }) {
   const createTask = useMutation(api.phone.createTask);
   const me = useQuery(api.phone.me, { token });
   const [draft, setDraft] = useState('');
   const [adding, setAdding] = useState<readonly Adding[]>([]);
   const nextKey = useRef(0);
-  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
-  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const { ticks, sending, problem, setProblem, tick } = useTicks(token, runnerId);
   const [closedOpen, setClosedOpen] = useState(false);
-  const [problem, setProblem] = useState<string>();
-  const canAdd = !workspace && canAddTasks(me?.apiVersion);
+  const canAdd = canAddTasks(me?.apiVersion);
   // Still loading, or nothing yet on a backend too old to add one (or the
   // experiment off there): no section at all.
   if (!live || (!live.length && !canAdd && !adding.length)) return null;
@@ -42,39 +37,8 @@ export function TaskList({ token, runnerId, projectId, threads, live, workspace 
   const groups = grouped(tasks, (id) => {
     const t = byId.get(id);
     return t ? threadLive(t) : undefined;
-  }, !!workspace);
+  });
   const open = tasks.filter((t) => !isClosed(t.state)).length;
-
-  const tick = (t: ProjectTask) => {
-    const state = nextState(t);
-    setProblem(undefined);
-    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
-    setSending((s) => new Set(s).add(t.id));
-    const undo = () =>
-      setTicks((m) => {
-        const next = new Map(m);
-        next.delete(t.id);
-        return next;
-      });
-    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
-      .then((r) => {
-        if (r === null) {
-          undo();
-          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
-        }
-      })
-      .catch((e: unknown) => {
-        undo();
-        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
-      })
-      .finally(() =>
-        setSending((s) => {
-          const next = new Set(s);
-          next.delete(t.id);
-          return next;
-        }),
-      );
-  };
 
   const add = () => {
     const title = cleanTitle(draft);
@@ -97,9 +61,9 @@ export function TaskList({ token, runnerId, projectId, threads, live, workspace 
 
   return (
     <section className="block tasks">
-      {workspace ? null : <h2>
+      <h2>
         Tasks{open ? <span className="tasks-count">{open} open</span> : null}
-      </h2>}
+      </h2>
       {problem ? (
         <div className="tasks-problem" role="alert">
           {problem}
@@ -162,12 +126,12 @@ export function TaskList({ token, runnerId, projectId, threads, live, workspace 
                     <>
                       <span className="task-n">{pending ? '' : `#${t.number}`}</span>
                       <span className={`task-title ${isClosed(t.state) ? 'closed' : ''}`}>{t.title}</span>
-                      {workspace ? <span className="task-labels">{workspace.labels(t)}</span> : thread ? <span className="task-thread">{thread.title || 'Untitled'}</span> : null}
+                      {thread ? <span className="task-thread">{thread.title || 'Untitled'}</span> : null}
                       {owner ? <span className="task-owner">{owner}</span> : null}
                     </>
                   );
                   return (
-                    <li key={t.id} className={`task-row ${workspace?.selected === t.id ? 'chosen' : ''} ${pending ? 'pending' : ''}`} style={{ paddingLeft: 6 + 18 * depth }}>
+                    <li key={t.id} className={`task-row ${pending ? 'pending' : ''}`} style={{ paddingLeft: 6 + 18 * depth }}>
                       <button
                         className="task-tick"
                         disabled={busy}
@@ -177,9 +141,7 @@ export function TaskList({ token, runnerId, projectId, threads, live, workspace 
                       >
                         {busy ? <span className="spinner" /> : <Mark status={s} question={t.type === 'question'} />}
                       </button>
-                      {workspace ? (
-                        <button className="task-body" onClick={() => workspace.select(t.id)} title={t.title + ' · ' + workspace.labels(t)}>{body}</button>
-                      ) : threadId ? (
+                      {threadId ? (
                         <a
                           className="task-body"
                           href={threadPath(threadId)}
@@ -209,10 +171,50 @@ export function TaskList({ token, runnerId, projectId, threads, live, workspace 
   );
 }
 
+// Ticking a task off, or opening it again: shown at once, rolled back with a
+// short note if it's refused.
+export function useTicks(token: string, runnerId: string) {
+  const setState = useMutation(api.phone.setTaskState);
+  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
+  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const [problem, setProblem] = useState<string>();
+  const tick = (t: ProjectTask) => {
+    const state = nextState(t);
+    setProblem(undefined);
+    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
+    setSending((s) => new Set(s).add(t.id));
+    const undo = () =>
+      setTicks((m) => {
+        const next = new Map(m);
+        next.delete(t.id);
+        return next;
+      });
+    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
+      .then((r) => {
+        if (r === null) {
+          undo();
+          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
+        }
+      })
+      .catch((e: unknown) => {
+        undo();
+        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
+      })
+      .finally(() =>
+        setSending((s) => {
+          const next = new Set(s);
+          next.delete(t.id);
+          return next;
+        }),
+      );
+  };
+  return { ticks, sending, problem, setProblem, tick };
+}
+
 // A task's status as a small mark, as the Mac's: an empty ring to do, half
 // filled in progress, a faint ring waiting, filled needing Mike, a tick
 // closed. A question's ring has a "?" in it.
-function Mark({ status, question }: { status: Status; question: boolean }) {
+export function Mark({ status, question }: { status: Status; question: boolean }) {
   if (isClosed(status)) {
     return (
       <span className={`task-mark ${status}`} aria-hidden>

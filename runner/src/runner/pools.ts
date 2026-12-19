@@ -985,7 +985,7 @@ export const poolsPart = {
     const eligible = this.poolTurnAccounts(rec, pool, accounts, deferredSchedule === 'reset');
     const to = early === undefined ? undefined : eligible.find((a) => a.id === early && modelLoginOk(a, this.turnModel(rec, a, now)) && pool.accountIds.includes(a.id));
     if (to) {
-      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(viewForModel(current, threadModel), now, true)}` : `${rec.accountId} isn't on this Mac`);
+      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(viewForModel(current, threadModel), now, true)}` : `${rec.accountId} isn't available on ${this.ownName ?? 'this runner'}`);
       moved = true;
     } else if (!current || !eligible.includes(current) || !pool.accountIds.includes(current.id) || !modelLoginOk(current, threadModel)) {
       const next = nextLogin(pool, this.modelViews(rec, eligible, now), rec, now, (id) => this.dryUntil(id));
@@ -999,7 +999,7 @@ export const poolsPart = {
           return;
         }
       } else {
-        const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(viewForModel(current, threadModel), now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't on this Mac`;
+        const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(viewForModel(current, threadModel), now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't available on ${this.ownName ?? 'this runner'}`;
         this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why);
         moved = true;
       }

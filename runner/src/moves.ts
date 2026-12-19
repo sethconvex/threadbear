@@ -457,6 +457,10 @@ export class Moves {
     );
   }
 
+  busyForSleep(): boolean {
+    return !!(this.working.size || this.lookingUp.size || this.retries.size) || [...this.rows.values()].some((m) => !ENDED.includes(m.state));
+  }
+
   close(): void {
     this.stop?.();
     this.stop = undefined;

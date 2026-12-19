@@ -1,6 +1,7 @@
 // The activity bar and the right rail.
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
+import { okValue } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4', Recipes: '⌘5', 'Live pages': '⌘6' };
@@ -45,6 +46,18 @@ When('I click the Settings gear', async function (this: ThreadbearWorld) {
 
 // The accent dot is something only Mike can do; the grey one something
 // that sorts itself out (ActivityButton's `dot` and `quietDot`).
+// A real right-click on it, through the window's hit testing.
+When('I right-click {string} in the activity bar', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`${title} in the activity bar`, (d) => d.rails?.activity.some((b) => b.title === title));
+  const [x, y] = okValue(await this.app.do({ cmd: 'label-point', label: title })).split(/\s+/).map(Number);
+  await this.app.do({ cmd: 'click-at', x, y, right: true });
+});
+
+// The count's colour: grey, amber or red (Tasks' badge, task_badge.rs).
+Then("the activity bar's {string} button's count is {word}", async function (this: ThreadbearWorld, title: string, tone: string) {
+  await this.until(`${title}'s count ${tone}`, (d) => (d.rails?.activity.find((b) => b.title === title) as { tone?: string } | undefined)?.tone === tone);
+});
+
 Then("the activity bar's {string} button has the accent dot", async function (this: ThreadbearWorld, title: string) {
   await this.until(`the accent dot on ${title}`, (d) => d.rails?.activity.find((b) => b.title === title)?.dot === true);
 });

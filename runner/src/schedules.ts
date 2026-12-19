@@ -1252,6 +1252,14 @@ export class Scheduler {
     return [...this.rememberOutcome(rec)];
   }
 
+  // Until timers can wake a stopped machine, leave the runner hosting
+  // scheduled work up. A check in flight also needs to finish its receipt.
+  busyForSleep(): boolean {
+    if (this.inFlight.size || this.runningNow.size) return true;
+    for (const rec of this.items.values()) if (!rec.paused && !rec.finishedAt && this.mine(rec)) return true;
+    return false;
+  }
+
   list(threadId?: string): Schedule[] {
     return this.listRecords(threadId).map((s) => this.view(s));
   }

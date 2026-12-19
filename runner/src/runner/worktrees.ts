@@ -692,8 +692,8 @@ export const worktreesPart = {
   // Commit-pinned landing requested by a thread below Full access (`tb land`
   // -> `threads.land`). Always puts up a human-only Mac approval card
   // (`noReview: true`) naming the exact commit, re-verifies HEAD and a clean
-  // tree after approval, and runs `tb land --expect-commit <commit>` outside
-  // the agent's sandbox as the runner.
+  // tree after approval, and runs `tb land --expect-commit <commit>` as the
+  // runner, outside the agent's shell.
   async requestLand(
     this: Runner,
     threadId: string,
@@ -869,10 +869,10 @@ export const worktreesPart = {
         ...(setup ? { setup } : {}),
         ...(params.full ? { full: true } : {}),
         ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
-        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which runs outside the sandbox during landing.` } : {}),
+        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which Threadbear runs during landing.` } : {}),
         note: check
-          ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout outside the sandbox, then moves main to ${short}.`
-          : `Moves main to ${short} outside the sandbox.`,
+          ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout, then moves main to ${short}.`
+          : `Moves main to ${short}.`,
       };
 
       const ans = await this.requestAgentApproval(threadId, { name: 'tb land', title, input, noReview: true, ...(signal ? { signal } : {}) });

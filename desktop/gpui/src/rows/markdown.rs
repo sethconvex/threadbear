@@ -1,6 +1,8 @@
 // Reply text: MarkdownRenderer.swift's look in gpui-kit's TextView. The kit
 // does the blocks; this sets its sizes, spacing and colours to the Swift
 // app's, and sends links where they should go.
+pub(crate) mod pictures;
+
 use super::metrics::CODE_PAD;
 use crate::open_gate::Origin;
 use crate::style::{self, size};

@@ -116,6 +116,8 @@ export type RunnerStatus = {
   secretCheck?: SecretCheckStatus;
   // Agent Archive's sync, with the archive experiment on (agent-archive.ts; main.ts adds it).
   archive?: ArchiveStatus;
+  // The thread index, with archiveSearch on (archive-search.ts; main.ts adds it).
+  archiveSearch?: import('./archive-search.ts').ArchiveStatus;
   // Dialogs on this Mac's screen and Full Disk Access (mac-screen.ts; main.ts adds it).
   macScreen?: MacScreenStatus;
 };

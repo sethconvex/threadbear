@@ -34,7 +34,7 @@ const HIT_BRIEF_CHARS = 200;
 export type AskState = 'running' | 'open' | 'hibernating' | 'archived';
 
 // What a candidate is chosen and described from.
-export type AskRecord = Pick<ThreadRecord, 'id' | 'title' | 'cwd' | 'lastActivityAt' | 'preview' | 'keywords' | 'brief' | 'wasPrivate' | 'sample' | 'coordinatorHelperFor' | 'handoff' | 'moved'>;
+export type AskRecord = Pick<ThreadRecord, 'id' | 'title' | 'cwd' | 'lastActivityAt' | 'preview' | 'keywords' | 'brief' | 'wasPrivate' | 'sample' | 'handoff' | 'moved'>;
 export type AskThread = { rec: AskRecord; state: AskState };
 
 export type AskHit = { threadId: string; sure: boolean; brief?: string };
@@ -95,10 +95,10 @@ export function askScore(words: readonly string[], rec: Pick<AskRecord, 'title' 
 }
 
 // Never sent to a model: in a private folder now, or once (its brief and
-// search words came from what was said there), a sample thread, which is
-// made up, or a coordinator's helper, which search doesn't show either.
+// search words came from what was said there), or a sample thread, which
+// is made up.
 function mayList(rec: AskRecord, isPrivateFolder: (cwd: string) => boolean): boolean {
-  if (rec.wasPrivate || rec.sample || rec.coordinatorHelperFor) return false;
+  if (rec.wasPrivate || rec.sample) return false;
   return !isFolderPrivate(rec.cwd, isPrivateFolder) && !isFolderPrivate(rec.handoff?.fromCwd, isPrivateFolder) && !isFolderPrivate(rec.moved?.fromCwd, isPrivateFolder);
 }
 

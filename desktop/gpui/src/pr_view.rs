@@ -1682,6 +1682,7 @@ impl SidePane {
                     let _ = side.update(cx, |this, cx| this.follow_link(&url, cx));
                 },
             )
+            .image_source(pr_picture)
     }
 
     fn pr_diff(
@@ -2191,6 +2192,16 @@ fn pr_checks(pr: &PrView, p: Palette, cx: &mut App) -> AnyElement {
         }
     }
     col.into_any_element()
+}
+
+/// A picture in a PR's words: fetched when it's one of GitHub's own, as
+/// github.com would show it, and otherwise nothing, as in a reply
+/// (pr_pictures.rs says why).
+fn pr_picture(uri: &gpui_kit::SharedUri) -> gpui_kit::ImageSource {
+    match threadbear_core::pr_pictures::picture_url(uri.as_ref()) {
+        Some(url) => crate::fit_picture::web_source(url),
+        None => crate::rows::markdown::picture_source(uri, false),
+    }
 }
 
 /// The markdown plugin that draws `[\u{2060}](tbpr:<url>)` before a PR link

@@ -11,7 +11,9 @@ import { pastedOf } from './picture-chips';
 import { go } from './route';
 import { ReviewRow } from './review-row';
 import type { LabReviewLedger } from './lab-review';
-import { duration, gapLabel, startsTurn, type Item } from './turns';
+import { duration, startsTurn, type Item } from './turns';
+import { gapView, noteTime, noteView } from './note-card';
+import { NoteRow } from './note-pill';
 import { mapTurnAnchorIds, mapTurnMeta } from './transcript-meta';
 import * as Icon from './icons';
 
@@ -100,16 +102,16 @@ export function TranscriptRows({
     }
     if (item.kind === 'gap') {
       return (
-        <div key={`g${item.gap.seq}`} id={anchorId} className="turn-gap" data-seq={item.gap.seq}>
-          <span>{gapLabel(item.gap)}</span>
+        <div key={`g${item.gap.seq}`} id={anchorId} data-seq={item.gap.seq}>
+          <NoteRow view={gapView(item.gap)} time={noteTime(item.gap.to)} />
         </div>
       );
     }
     const m = item.m;
     if (item.kind === 'note') {
       return (
-        <div key={m.seq} id={anchorId} className="login-note" data-seq={m.seq}>
-          {m.text}
+        <div key={m.seq} id={anchorId} data-seq={m.seq}>
+          <NoteRow view={noteView(m.text, m.noteCard)} time={noteTime(m.at)} />
         </div>
       );
     }
@@ -121,7 +123,7 @@ export function TranscriptRows({
         <Fragment key={m.seq}>
           {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={threadPath ?? ((id) => `/t/${id}`)} /> : null}
           <div id={anchorId} data-seq={m.seq}>
-            <FoldedLine folded={folded} onOpen={() => toggleOpen(m.seq)} fullId={resolveThreadId ?? (() => undefined)} />
+            <FoldedLine folded={folded} onOpen={() => toggleOpen(m.seq)} fullId={resolveThreadId ?? (() => undefined)} at={m.at} />
           </div>
         </Fragment>
       );

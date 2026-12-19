@@ -39,6 +39,9 @@
   --removed-bg: rgba(217, 51, 51, 0.09);
   --removed-text: #cc2626;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  /* Notes' kinds (note-pill.tsx), the Mac's style::note_tint. */
+  --note-warning: #b06d00; --note-hibernate: #6b5bd6; --note-wake: #a57c00; --note-inbox: #1f6fd1;
+  --note-login: #248a3d; --note-folder: #0b7fa3; --note-outside: #b35a1f; --note-other: #6e6e73;
   --font: 'Allo', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
   --display: 'Allo', -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, monospace;
@@ -75,6 +78,8 @@
     --removed-bg: rgba(242, 77, 77, 0.12);
     --removed-text: #ff7373;
     --shadow: 0 12px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --note-warning: #ffb340; --note-hibernate: #a594ff; --note-wake: #ffd04d; --note-inbox: #64b5ff;
+    --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6;
   }
 }
 :root[data-theme='light'] { color-scheme: light; }
@@ -108,6 +113,8 @@
   --removed-bg: rgba(242, 77, 77, 0.12);
   --removed-text: #ff7373;
   --shadow: 0 12px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --note-warning: #ffb340; --note-hibernate: #a594ff; --note-wake: #ffd04d; --note-inbox: #64b5ff;
+  --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6;
 }
 
 * { box-sizing: border-box; }
@@ -383,6 +390,11 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 .rail-btn > svg { width: 17px; height: 17px; }
 .rail-btn .word { display: none; }
 .rail-btn b { position: absolute; right: -3px; top: -3px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: var(--fill); border: 1px solid var(--side); font-size: 9.5px; font-weight: 600; line-height: 13px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* The Tasks count: filled amber, or red when a task is overdue (rail.tsx). */
+.rail-btn b.amber { background: var(--orange); color: #fff; border-color: var(--side); }
+:root[data-theme='dark'] .rail-btn b.amber { color: #000; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme='light']) .rail-btn b.amber { color: #000; } }
+.rail-btn b.red { background: var(--red); color: #fff; border-color: var(--side); }
 .tile { position: relative; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--hover); font-size: 12px; font-weight: 600; color: var(--muted); }
 .tile:hover { color: var(--text); text-decoration: none; }
 .tile.on { background: var(--fill); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-strong); }
@@ -533,10 +545,60 @@ a.thread-chip:hover { text-decoration: underline; }
 /* Desktop footer row: 11px faint, height 27px */
 .meta { height: 27px; display: flex; align-items: center; font-size: 11px; color: var(--faint); }
 /* "5 min later · Codex answered": a thin rule with the wait in the middle. */
-.turn-gap { height: 34px; display: flex; align-items: center; gap: 12px; font-size: 11px; line-height: 1.4; color: var(--faint); }
-.turn-gap::before, .turn-gap::after { content: ''; flex: 1 1 48px; border-top: 1px solid var(--line); }
-.turn-gap > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.login-note { padding: 6px 0; font-size: 11px; line-height: 17px; color: var(--muted); text-align: center; text-wrap: balance; }
+/* Notes: Threadbear's own notes, the wait between turns and a schedule's folded
+   message, each a pill on a hairline across the column (note-pill.tsx, the
+   Mac's rows/note.rs). An opening one's line bends down round a box tinted by
+   its kind, the pill sitting on its top edge. Pill 26px high, box radius 14. */
+.note-row { --tint: var(--note-other); padding: 21px 0 15px; transition: padding-bottom 0.35s cubic-bezier(0.34, 1.4, 0.64, 1); }
+.note-row.open { padding-bottom: 19px; }
+.note-row.k-hibernate, .note-row.k-schedule { --tint: var(--note-hibernate); }
+.note-row.k-wake { --tint: var(--note-wake); }
+.note-row.k-inbox { --tint: var(--note-inbox); }
+.note-row.k-login { --tint: var(--note-login); }
+.note-row.k-folder { --tint: var(--note-folder); }
+.note-row.k-outside { --tint: var(--note-outside); }
+.note-row.warn { --tint: var(--note-warning); }
+.note-seam { position: relative; border: 1px solid transparent; border-top-color: var(--line); border-radius: 0; transition: border-color 0.35s, border-radius 0.35s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.35s; }
+.note-row.open .note-seam { border-color: color-mix(in srgb, var(--tint) 32%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--tint) 4.5%, transparent); }
+/* Hugs the pill in the page's colour, so the line stops at its edges. */
+.note-lg { position: absolute; left: 50%; top: 0; transform: translate(-50%, -50%); max-width: 90%; display: flex; border-radius: 999px; background: var(--bg); }
+.note-pill { display: flex; align-items: center; gap: 7px; min-width: 0; height: 26px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--card-bg); font: inherit; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; text-align: left; transition: border-color 0.3s, background-color 0.15s; }
+button.note-pill { cursor: pointer; user-select: none; }
+button.note-pill:hover { background: var(--fill); }
+.note-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.note-row.open .note-pill { border-color: color-mix(in srgb, var(--tint) 40%, transparent); }
+.note-row.warn .note-pill { border-color: color-mix(in srgb, var(--tint) 35%, transparent); background: color-mix(in srgb, var(--tint) 8%, transparent); }
+.note-row.warn.open .note-pill { border-color: color-mix(in srgb, var(--tint) 40%, transparent); }
+.note-ic { flex: none; display: flex; color: var(--tint); }
+.note-ic svg { width: 13px; height: 13px; }
+.note-head { flex: 0 0.001 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--text); }
+.note-row.warn .note-head { color: var(--tint); }
+.note-detail { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.note-time { flex: none; color: var(--faint); }
+.note-chev { flex: none; width: 11px; height: 11px; color: var(--faint); transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.note-row.open .note-chev { transform: rotate(90deg); }
+.note-row.open .note-ic svg { animation: note-rock 0.6s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.note-row.warn.open .note-ic svg { animation: note-shake 0.45s ease; }
+@keyframes note-rock { 0% { transform: rotate(0); } 35% { transform: rotate(-20deg); } 70% { transform: rotate(8deg); } 100% { transform: rotate(0); } }
+@keyframes note-shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-2px); } 40% { transform: translateX(2px); } 60% { transform: translateX(-1.5px); } 80% { transform: translateX(1.5px); } }
+/* The box grows to fit, a little past it and back, its words fading in after. */
+.note-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.38s cubic-bezier(0.2, 0.9, 0.3, 1.05); }
+.note-row.open .note-body { grid-template-rows: 1fr; }
+.note-body > div { min-height: 0; overflow: hidden; padding: 0 20px; transition: padding 0.38s cubic-bezier(0.2, 0.9, 0.3, 1.05); }
+.note-row.open .note-body > div { padding: 23px 20px 14px; }
+.note-in { text-align: left; }
+.note-in > * { opacity: 0; transform: translateY(-4px); transition: opacity 0.2s, transform 0.3s; }
+.note-row.open .note-in > * { opacity: 1; transform: none; }
+.note-row.open .note-in > :nth-child(1) { transition-delay: 0.08s; }
+.note-row.open .note-in > :nth-child(2) { transition-delay: 0.16s; }
+.note-full { margin: 0; font-size: 12.5px; line-height: 19px; color: color-mix(in srgb, var(--text) 80%, transparent); overflow-wrap: anywhere; }
+.note-facts { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 10px 0 0; }
+.note-fact { min-width: 0; max-width: 280px; }
+.note-fact dt { font-size: 10.5px; line-height: 15px; color: var(--faint); }
+.note-fact dd { margin: 0; font-size: 12px; line-height: 17px; color: color-mix(in srgb, var(--text) 90%, transparent); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .note-row, .note-row *, .note-row *::before { animation: none !important; transition: none !important; }
+}
 .failed-note { color: var(--muted); font-size: 14px; padding: 6px 0; }
 
 /* The rail's views: a list in the sidebar, a page in the main column. */
@@ -669,9 +731,32 @@ a.task-body:hover { text-decoration: none; }
 .ask-q { font-weight: 600; }
 .ask-q .md p { margin-bottom: 4px; }
 .ask-why { font-weight: 400; color: var(--muted); font-size: 13.5px; margin-top: 2px; }
-.choices { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+/* flex: none: a tall card scrolls (.card's max-height) rather than squashing and clipping its lists. */
+.choices { display: flex; flex-direction: column; flex: none; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .choice { display: flex; align-items: flex-start; gap: 10px; padding: 8px 12px; border: 0; background: none; text-align: left; width: 100%; font-size: 14px; }
 .choice + .choice { border-top: 1px solid var(--line); }
+/* A done card's follow-up: its row's button, and Save as task at the end, a hit target of its own. */
+.choice-row { display: flex; align-items: flex-start; }
+.choice-row + .choice-row { border-top: 1px solid var(--line); }
+.choice-row:hover { background: var(--hover); }
+.choice-row .choice { flex: 1; min-width: 0; }
+.choice-row .choice:hover { background: none; }
+.save-follow-up { flex: none; display: grid; place-items: center; width: 30px; height: 28px; margin: 3px 6px 0 0; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--faint); }
+.save-follow-up:hover { background: var(--fill); color: var(--text); }
+.save-follow-up svg { width: 17px; height: 17px; }
+/* Save as task's form (save-task-dialog.tsx): each field's label over its value, as the iPhone's sheet. */
+.confirm.save-task { width: min(420px, 100%); }
+.save-task-field { display: flex; flex-direction: column; gap: 3px; padding: 9px 12px; border-radius: 10px; background: var(--fill); }
+.save-task-field small { color: var(--muted); font-size: 12px; }
+.save-task-field input, .save-task-field textarea, .save-task-field select { border: 0; padding: 0; background: none; color: var(--text); font: inherit; font-size: 14px; outline: none; resize: vertical; }
+.save-task-field textarea { color: var(--muted); }
+.save-task-field textarea.save-task-title { color: var(--text); resize: none; }
+.save-task-project { flex-direction: row; align-items: center; justify-content: space-between; }
+.save-task-project select { color: var(--muted); text-align: right; cursor: pointer; }
+.save-task-field:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
+.save-task-note { font-size: 12.5px; }
+.save-task .tasks-problem { margin: 0; }
+.btn.primary .spinner { border-color: rgba(255, 255, 255, 0.4); border-top-color: #fff; }
 .choice:hover { background: var(--hover); }
 .choice .radio { width: 15px; height: 15px; margin-top: 3px; border-radius: 50%; border: 1.5px solid var(--faint); flex: none; }
 .choice .radio.check { border-radius: 4px; }
@@ -690,6 +775,11 @@ a.task-body:hover { text-decoration: none; }
 .choice .ready { margin-left: 8px; padding: 0 5px; border-radius: 4px; font-size: 12px; color: #34b34d; background: rgba(52, 179, 77, 0.14); }
 .choice .ready a { color: var(--accent, #0a84ff); text-decoration: none; }
 .choice .desc { display: block; color: var(--muted); font-size: 12.5px; }
+/* The done card's Tasks strip (done-tasks.ts), above its follow-ups: the words wrap, the state keeps right. */
+.done-tasks { margin-bottom: 10px; }
+.choice.task-row .task-words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.choice.task-row .task-state { flex: none; color: var(--muted); font-size: 12px; margin-top: 2px; white-space: nowrap; }
+.choice.task-row:disabled { cursor: default; }
 .ask-links { display: flex; gap: 8px; flex-wrap: wrap; }
 .approval-input { margin: 0; background: var(--code); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; max-height: 200px; overflow: auto; }
 .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 10px 16px; }
@@ -998,10 +1088,29 @@ a.lab-review-head:hover { color: var(--muted); }
 .workspace header, .capture-task > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .workspace-list > header .muted, .task-history header .muted { margin-right: auto; }
 .workspace-list > header input { width: clamp(110px, 15vw, 230px); }
-.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .clear) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
+.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .clear, .menu-choice, .task-fold button, .task-quiet, .task-more) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
 .workspace select { max-width: 45%; }
 .workspace button:not(:disabled):hover { color: var(--link); }
 .workspace button.save-task:not(:disabled), .workspace button[aria-pressed=true] { color: var(--link); background: var(--accent-soft); border-color: transparent; }
+.task-counts { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
+.task-capture-row { display: flex; align-items: flex-start; gap: 8px; margin: 18px 0 8px; }
+.task-capture-row .capture-task { flex: 1; min-width: 0; margin: 0; }
+.task-tools { display: flex; gap: 2px; padding-top: 4px; }
+.workspace .task-row { gap: 6px; }
+.task-fold { flex: none; width: 16px; display: grid; place-items: center; }
+.task-fold button, .task-quiet { display: flex; align-items: center; gap: 8px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; }
+.task-fold button { width: 16px; height: 16px; justify-content: center; }
+.task-fold svg, .task-quiet svg { width: 10px; height: 10px; transition: transform 0.15s; }
+.task-fold svg.open, .task-quiet svg.open { transform: rotate(90deg); }
+.task-quiet { flex: 1; padding: 8px 0 8px 3px; font-size: 12px; }
+.task-row.quiet { opacity: 0.55; }
+.task-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.workspace .task-text .task-labels { max-width: 100%; }
+.task-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.task-chip svg { width: 12px; height: 12px; }
+.task-when { flex: none; min-width: 26px; text-align: right; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.task-more { margin: 14px 0 0 26px; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; }
+.task-more:hover { color: var(--link); }
 .capture-task { margin: 18px 0 8px; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 9px; }
 .capture-task > div + div { margin-top: 6px; }
 .capture-task svg, .task-history svg { width: 14px; height: 14px; color: var(--muted); }
@@ -1029,7 +1138,7 @@ a.lab-review-head:hover { color: var(--muted); }
   .task-history { width: 100%; border-left: none; }
   .workspace-list > header input { flex: 1; }
   .workspace .task-body { flex-wrap: wrap; gap: 3px 6px; }
-  .workspace .task-title { flex-basis: calc(100% - 44px); }
-  .task-labels { margin-left: 40px; max-width: calc(100% - 42px); }
+  .workspace .task-text { flex-basis: calc(100% - 70px); }
+  .workspace .task-title { white-space: normal; }
   .workspace .task-owner { display: none; }
 }

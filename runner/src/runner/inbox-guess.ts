@@ -529,7 +529,7 @@ export const inboxGuessPart = {
     try {
       if (!quietInboxOn(this.cfg.home)) return;
       // Another lab's review of a change archives itself: nothing to learn.
-      if (rec.reviewOf || rec.coordinatorHelperFor || this.coordinators?.forThread(rec.id)) return;
+      if (rec.reviewOf) return;
       // A helper nobody's touched with no follow-ups archives itself
       // (quiet-inbox.ts). One that stays in the inbox for its follow-ups is
       // judged by the model alongside Mike's own threads.
@@ -551,12 +551,16 @@ export const inboxGuessPart = {
       // (unseenAnswerWhy).
       const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
       const pendingWhy = pendingStepWhy(next);
+      // A task of his that closes when he archives this is a decision, so it
+      // waits for him (docs/protocol/task-workspace.md, "Closing with the thread").
+      const taskWhy = this.taskWaitWhy?.(rec.id);
       // The log is read back to his message only when no rule above settled it.
-      const earlier = ends.length || visualWhy || pendingWhy || (helper && !next.length) ? undefined : earlierAnswer(this, st, seq);
+      const earlier = ends.length || visualWhy || pendingWhy || taskWhy || (helper && !next.length) ? undefined : earlierAnswer(this, st, seq);
       const unseenWhy = unseenAnswerWhy(st, earlier);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
       else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
       else if (pendingWhy) guesses = [{ by: 'rule', skip: false, why: pendingWhy }];
+      else if (taskWhy) guesses = [{ by: 'rule', skip: false, why: taskWhy }];
       else if (unseenWhy) guesses = [{ by: 'rule', skip: false, why: unseenWhy }];
       else if (helper && !next.length) return;
       else guesses = await this.askInboxGuess(st, reply, next, earlier && !earlier.putAway && earlier.reply ? earlier.reply : undefined);
@@ -648,7 +652,7 @@ export const inboxGuessPart = {
     // models/index.ts). Other agents don't count.
     const strong = guesses.find((g) => g.strong && decides(g.by));
     if (!strong?.skip || guesses.some((g) => g.by === 'rule')) return;
-    if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || rec.coordinatorHelperFor || rec.lastSeenSeq >= seq || isReminder(rec) || this.coordinators?.forThread(rec.id)) return;
+    if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || rec.lastSeenSeq >= seq || isReminder(rec)) return;
     // A design review or panel request waiting on his answer is his to see.
     if (rec.reviews?.some((r) => r.status === 'pending') || rec.panelRequest) return;
     // The models took a moment: anything since decides instead, as in

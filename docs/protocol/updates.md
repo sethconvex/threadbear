@@ -599,15 +599,6 @@ restart wait for busy threads. It hands over instead:
   primary `drain.handedOver { threadId }`; the primary loads it and carries
   on (the same seqs; a client's subscription keeps going). Once it keeps
   nothing, the draining runner exits.
-- The primary opts into coordinator wait reports with
-  `drain.hello { projectWaitReports: true }`. A draining runner can add
-  `projectWaitPending: true` to the live `thread.event` parameters of a
-  completed turn asking for a thread or workflow wait. The primary passes
-  the usual event to its clients and waits only to report it to coordinators.
-  `drain.projectWait { threadId, turnId, waiting }` settles that report:
-  `waiting: true` means that explicit wait took effect. When the result is
-  missing, the report goes through after a short deadline or when the runner
-  lets the thread go or disconnects. Older peers use the usual event alone.
 - A request for a thread the draining runner has already let go answers
   `-32030` ("moved"), and the primary handles it itself.
 - It lets the idle threads go before it stops listening on the runner's
@@ -804,10 +795,15 @@ checks). Quoted text and a heredoc's body aren't read as code, except a
 shell's `-c` script (`bash -lc` too), ssh's remote command, a `"$(…)"`
 substitution and a heredoc a shell or ssh reads; a quoted number is kept,
 so `sleep "60"` is still a minute. The text is read in linear
-time, as the hook runs on the runner's event loop. The reason tells the agent to wait
+time, as the hook runs on the runner's event loop. The reason tells the two
+waits apart. For a job the turn itself started in the background (its own
+`tb land`, a build), the agent ends its turn without `snooze` and gets a
+turn when the job ends: snoozing would stop the job, and a `tb land` still
+waiting in the queue would leave it (on 18 Dec one was lost that way). For
+something outside the CLI (CI, a deploy, another thread, a time) it waits
 with `schedule_message` on a cron (a one-off whose check prints nothing is
 done for good, which would drop the wait) and a `check` that prints once
-it's ready, then end its turn with `snooze`, so the thread hibernates and
+it's ready, then ends its turn with `snooze`, so the thread hibernates and
 the check wakes it. A
 short wait it will use within its turn (a server starting) goes through
 when the command carries `# short wait`. Codex's shell has no hook to

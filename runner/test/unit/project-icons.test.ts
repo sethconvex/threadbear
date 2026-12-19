@@ -230,6 +230,41 @@ test("Alex's and agents' choices stay until set back to automatic, following the
   s.librarian.stop();
 });
 
+test("a repo's new icon takes over from an agent's choice, never from Mike's", skipOnWindows(NO_RESIZE), async () => {
+  const s = setup(() => ({ ok: true, value: 'hammer', model: 'haiku' }));
+  const pool = folder(s.root, 'pool', { 'README.md': 'plans' });
+  const shed = folder(s.root, 'shed', { 'README.md': 'plans' });
+  const made = path.join(s.root, 'made.png');
+  fs.writeFileSync(made, png(64, 64));
+  const a = s.projects.create({ title: 'Pool', folders: [pool], by: 'mike' });
+  const b = s.projects.create({ title: 'Shed', folders: [shed], by: 'mike' });
+  await s.projects.chooseIcon(a.id, { path: made }, 'agent');
+  await s.projects.chooseIcon(b.id, { path: made }, 'mike');
+  const icon = (id: string) => s.projects.list().find((p) => p.id === id)!.icon;
+  await s.settle(ICON_SWEEP_MS);
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['agent', made]);
+  assert.ok(!('repoBest' in icon(a.id)!), 'what the repo had stays in the runner');
+
+  // Both repos get an app icon: the agent's gives way, Mike's stays.
+  fs.writeFileSync(path.join(pool, 'icon-512.png'), png(512, 512));
+  fs.writeFileSync(path.join(shed, 'icon-512.png'), png(512, 512));
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['librarian', path.join(pool, 'icon-512.png')]);
+  assert.deepEqual([icon(b.id)?.by, icon(b.id)?.from], ['mike', made]);
+
+  // An agent's choice made over a picture the repo already has stays.
+  await s.projects.chooseIcon(a.id, { path: made }, 'agent');
+  await s.settle(ICON_SWEEP_MS);
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['agent', made]);
+  // Until the repo's picture changes.
+  fs.writeFileSync(path.join(pool, 'icon-512.png'), png(512, 512, [10, 120, 200]));
+  await s.settle(ICON_SWEEP_MS);
+  assert.equal(icon(a.id)?.by, 'librarian');
+  s.librarian.stop();
+});
+
 test('the phone gets a PNG as it is, and an SVG copy from before is not sent', async () => {
   const dir = tmpDir();
   const pngPath = path.join(dir, 'p1-aaa.png');

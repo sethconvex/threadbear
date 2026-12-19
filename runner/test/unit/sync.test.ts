@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, OPTION_BUILT_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCREEN_API_VERSION, SCREEN_PORT_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, OPTION_BUILT_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCREEN_API_VERSION, SCREEN_PORT_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { MCP_MESSAGE_PREFIX } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
@@ -18,7 +18,8 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
 
@@ -770,6 +771,7 @@ test('the uploader never follows a redirect with the bytes, nor posts them in th
 
 import { BUTTONS_API_VERSION, COMMAND_ATTEMPT_API_VERSION, LOGIN_NOTES_API_VERSION, MESSAGE_CHARS, PLAN_API_VERSION, PLAN_CHARS, toMessageDoc, toolLine, inputSummary, WokeRows, WOKE_BY_API_VERSION, type Command, type MessageDoc } from '../../src/sync.ts';
 import { remoteAllowRefused, remoteCardShowsAll } from '../../src/tools.ts';
+import { useYearTokenHome } from '../../src/year-token.ts';
 import { applyShared, sharedFolders } from '../../src/login-share.ts';
 import { InstructionsStore } from '../../src/instructions.ts';
 
@@ -781,7 +783,7 @@ type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]
 // What the fake deployment's photos were fetched from, across setupFull calls in a test.
 const downloads: string[] = [];
 
-function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
+function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
   const calls: Call[] = [];
   // In the order they finish, with hold() keeping some back.
   const landed: Call[] = [];
@@ -818,6 +820,7 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
   const sync = new ConvexSync({
     config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1' },
     key: 'k',
+    cloudMachineId: opts.cloudMachineId,
     home: h.cfg.home,
     download: async (url) => {
       downloads.push(url);
@@ -2080,7 +2083,7 @@ test('a message row says which turn it is from, once the backend takes it', asyn
 test("a gone folder's move goes up as a note row, and no other folder note does", () => {
   const at = '2026-11-29T09:00:00.000Z';
   const text = "Moved to the default folder, /home/work: this thread's folder /gone wasn't there.";
-  assert.deepEqual(toMessageDoc('t', { type: 'system.note', seq: 4, ts: at, threadId: 't', text, folder: true } as never), { threadId: 't', seq: 4, role: 'note', text, at });
+  assert.deepEqual(toMessageDoc('t', { type: 'system.note', seq: 4, ts: at, threadId: 't', text, folder: true } as never), { threadId: 't', seq: 4, role: 'note', text, noteCard: { kind: 'folder', warning: true, headline: 'Moved folder', detail: "this thread's folder /gone wasn't there", facts: [{ label: 'Now in', value: '/home/work' }] }, at });
   assert.equal(toMessageDoc('t', { type: 'system.note', seq: 5, ts: at, threadId: 't', text: 'Moved to /x. The session carries on there.' } as never), undefined);
 });
 
@@ -2837,13 +2840,13 @@ test("commands: an answer naming its ask in the scrubbed words the phone saw goe
 });
 
 // A runner with the memory vault's rule cards, wired as main.ts does, and its sync.
-function ruleCardSync() {
+function ruleCardSync(opts: Parameters<typeof setupFull>[0] = {}) {
   const vault = new MemoryVault({ dataDir: tmpDir('tb-vault-'), token: 'tok', git: false });
   let methods: ReturnType<typeof memoryVaultMethods> | undefined;
   const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ on: () => true, vault, methods: () => methods ?? {} }) });
   methods = memoryVaultMethods({ vault, on: () => true, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
   const memory = memoryToolControl({ vault, on: () => true, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
-  return { vault, memory, ...setupFull({}, h) };
+  return { vault, memory, ...setupFull(opts, h) };
 }
 
 test("commands: a rule card the scrubbing changed can't be added from the phone, and one the phone can't tell apart settles nothing", async () => {
@@ -2864,8 +2867,11 @@ test("commands: a rule card the scrubbing changed can't be added from the phone,
     push([{ commandId: `c${++n}`, kind: 'send', threadId: t.id, args: { text: answers.map((a) => `${a.action}\n${a.answer}`).join('\n\n'), answers }, createdAt: n }]);
     await tick(10);
   };
-  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  // A rule card's words as the phone has them: scrubbed as the rule they hold (ruleAskSent).
+  const safe = new Scrubber({ env: {}, folders: false }).safeText;
+  const scrub = (action: string) => safe(ruleAskSent({ action, rule: {} }, safe).action);
   const crew = (title: string) => `Add this rule to the "${title}" project's crew rules: "- Rotate keys."`;
+  assert.equal(scrub(crew('AKIAABCDEFGHIJKLMNOP')), 'Add this rule to the "[REDACTED]" project\'s crew rules: "- Rotate keys."', 'with nothing escaped, as any text is');
 
   memory.proposeRule(me, { scope: 'project', project: 'p_a', rule: 'Rotate keys.' });
   end();
@@ -2896,6 +2902,96 @@ test("commands: a rule card the scrubbing changed can't be added from the phone,
   await phone([{ action: scrub(crew('AKIA1234567890ABCDEF')), answer: 'Skip' }]);
   assert.deepEqual(vault.listProposals().map((p) => p.targetPath), ['projects/p_a/CREW.md']);
   assert.match(s.sent.at(-1)!.text, /The user skipped the rule "- Rotate keys\." on its card/);
+});
+
+test("commands: a rule card's words go up scrubbed as the rule they hold, and a change shown redacted can't be approved from there", async () => {
+  // Neon's review, 18 Dec 2026: the words escape Markdown's characters
+  // (github\_pat\_...), which hid a value from the scrubbing that the parts
+  // beside them went up without, and only the words were checked on a click.
+  const { h, sync, push, vault, memory, calls } = ruleCardSync({ apiVersion: BACKEND_API_VERSION });
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'rules', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  const me = { id: t.id, cwd: h.cfg.defaults.cwd, projects: [] };
+  let n = 0;
+  const end = () => {
+    s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e${++n}`, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+    s.result('completed', undefined, undefined, { answered: [...(h.runner.mustGet(t.id).rt.turn?.messages ?? [])] });
+  };
+  const phone = async (answers: { action: string; answer: string }[]) => {
+    push([{ commandId: `c${++n}`, kind: 'send', threadId: t.id, args: { text: answers.map((a) => `${a.action}\n${a.answer}`).join('\n\n'), answers }, createdAt: n }]);
+    await tick(10);
+  };
+  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  const key = `github_pat_${'A1b2'.repeat(6)}`;
+  const was = `- Use ${key} for CI.`;
+  const rules = `# Rules\n${was}\n- Other\n`;
+  vault.writeUserRule('global/RULES.md', rules);
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  const ask = h.runner.get(t.id).asks![0]!;
+  assert.deepEqual(ask.rule, { title: 'Remove this rule from your global rules?', remove: [was] });
+  assert.equal(scrub(ask.action), ask.action, 'escaped, the scrubbing alone misses it');
+  const sent = ruleAskSent(ask, scrub);
+  assert.doesNotMatch(sent.action, /A1b2A1b2/);
+  assert.equal(sent.action, 'Remove this rule from your global rules: "- Use \\[REDACTED\\] for CI."');
+  assert.equal(ruleAskSent({ action: 'Add this rule to your global rules: "- Plain\\."', rule: { title: 'x' } }, scrub).action, 'Add this rule to your global rules: "- Plain\\."', 'one with nothing to hide goes as it is');
+  // What went up: its words and its parts, none with the value.
+  await sync.flushNow();
+  const up = calls.filter((c) => c.fn === 'sync:upsertThreads').flatMap((c) => c.args.threads as ThreadDoc[]).filter((d) => d.asks?.length).at(-1)!;
+  assert.deepEqual(up.asks, [{ action: sent.action, options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: ['- Use [REDACTED] for CI.'] } }]);
+  assert.equal(JSON.stringify(calls).includes('A1b2A1b2'), false);
+  // Remove from the phone, which showed it with the value hidden: refused.
+  await phone([{ action: scrub(sent.action), answer: 'Remove' }]);
+  assert.equal(vault.read('global/RULES.md'), rules);
+  assert.match(s.sent.at(-1)!.text, /picked Remove on the card for taking out the rule .* from the phone or the website, which didn't show all of it .* so nothing was changed/);
+  // And from another Mac, which named the ask's own words but drew its parts with the value hidden.
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  assert.equal(h.runner.get(t.id).asks?.[0]?.action, ask.action);
+  await phone([{ action: ask.action, answer: 'Remove' }]);
+  assert.equal(vault.read('global/RULES.md'), rules);
+  assert.equal(vault.listProposals().length, 1);
+  assert.match(s.sent.at(-1)!.text, /which didn't show all of it .* so nothing was changed/);
+  // Skip from there still dismisses it.
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  await phone([{ action: scrub(sent.action), answer: 'Skip' }]);
+  assert.deepEqual(vault.listProposals(), []);
+  assert.equal(vault.read('global/RULES.md'), rules);
+});
+
+test("a rule card's words are scrubbed as the rule they hold on an older backend's row too, and in the message that answers it", () => {
+  // Neon's and Opus's second reviews, 18 Dec 2026: the row lost `rule` before the scrubbing looked for it, and the answer's message repeats the words.
+  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  const key = `github_pat_${'A1b2'.repeat(6)}`;
+  const action = `Remove this rule from your global rules: "- Use github\\_pat\\_${'A1b2'.repeat(6)} for CI."`;
+  const ask = { action, options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: [`- Use ${key} for CI.`] } };
+  assert.equal(scrub(action), action, 'escaped, the scrubbing alone misses it');
+  const now = Date.now();
+  const t = { id: 't', title: 'T', cwd: '/w', accountId: 'claude-3', provider: 'claude', permissionMode: 'full', status: 'idle', live: false, needsYou: true, needs: 'you', createdAt: '2026-12-18T01:00:00.000Z', updatedAt: '2026-12-18T01:00:00.000Z', lastActivityAt: '2026-12-18T01:00:00.000Z', preview: 'p', lastSeq: 6, lastSeenSeq: 6, asks: [ask], asksSeq: 6 } as unknown as ThreadSummary;
+  const doc = toThreadDoc(t, 'r', now, undefined, undefined, undefined, scrub);
+  const sent = 'Remove this rule from your global rules: "- Use \\[REDACTED\\] for CI."';
+  assert.equal(doc.asks?.[0]?.action, sent);
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION - 1, now).asks, [{ action: sent, options: ['Remove', 'Skip'] }]);
+  // His answer on the Mac repeats the ask's words, alone or numbered.
+  for (const text of [`${action}\nSkip`, `1. ${action}\n   Skip\n\n2. Merge it?\n   Yes`]) {
+    const m = toMessageDoc('t', { seq: 7, ts: '2026-12-18T01:00:00.000Z', threadId: 't', type: 'user.message', text, images: [], answers: [{ action, answer: 'Skip' }] } as never, scrub)!;
+    assert.equal(m.text.includes('A1b2A1b2'), false, m.text);
+    assert.ok(m.text.includes(sent));
+    assert.deepEqual(m.answers?.[0], { action: sent, answer: 'Skip' });
+  }
+});
+
+test("a rule card's parts go only to a backend that takes them; an older one gets its words, which say the same", () => {
+  const doc = { threadId: 't', asks: [{ action: 'Remove this rule from your global rules: "- Old"', options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: ['- Old'] } }], asksSeq: 3 } as unknown as ThreadDoc;
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION, Date.now()).asks, doc.asks);
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION - 1, Date.now()).asks, [{ action: 'Remove this rule from your global rules: "- Old"', options: ['Remove', 'Skip'] }]);
 });
 
 test('end-of-turn cards: next steps come from the last turn.completed while the thread is idle and done', async () => {
@@ -5016,6 +5112,26 @@ test("a runner's message row goes with its wakeReason only from API 98", async (
   }
 });
 
+test("a note row goes with its card only from API 149, read from the words as they went", async () => {
+  for (const [backend, says] of [[NOTE_CARD_API_VERSION, true], [NOTE_CARD_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.moveLogin(f.h.runner.threads.get(t.id)!, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit, back at 11:30 am');
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.deepEqual(note.noteCard, says ? noteCard(note.text) : undefined, `backend ${backend}`);
+    if (says) assert.equal(note.noteCard!.kind, 'login');
+    await f.sync.stop();
+  }
+});
+
 // Year-long token… from the Mac's Settings > Runners (year-token-maker.ts): only
 // a command the main Mac queued (from: "mac") reaches the maker; the phone's
 // can't, and the answer goes back as the call's result.
@@ -5091,10 +5207,12 @@ test("logins.sealKey and logins.share calls: only the main Mac's reach them, and
 // the next heartbeat asks for #3 again with the same attempt, which the
 // backend answers yes. It ran then and put the logins back, with the main
 // Mac never sending again. Through the real applyShared, made-up tokens.
-test('logins.share: a lost take that runs after a later share landed is refused, and puts no login back', async () => {
+test('logins.share: a lost take that runs after a later share landed is refused, and puts no login back', async (t) => {
+  t.after(() => useYearTokenHome(undefined));
   for (const [label, fourth, left] of [['switched off', [], []], ['one removed, left on', ['b@example.com'], ['b@example.com']]] as const) {
     const dir = tmpDir();
     const layout = { accountsDir: path.join(dir, 'accounts'), claudeMainDir: path.join(dir, '.claude'), claudeMainJson: path.join(dir, '.claude.json') };
+    useYearTokenHome({ home: dir, ...layout });
     const takenBy = new Map<string, unknown>();
     let lose = 's3';
     const { sync, push, calls, h } = setupFull({
@@ -5403,4 +5521,42 @@ test('histories backfills via ids() and skips list() and summary lookups for fil
   assert.deepEqual(peekIds, []);
   assert.deepEqual(getIds, []);
   await sync.stop();
+});
+
+test('cloud idle waits for a take and its receipt, rechecks pending work and fences callbacks on shutdown', async () => {
+  const take = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let pending = true;
+  const { h, sync, calls, push, applied } = setupFull({
+    cloudMachineId: 'fly-1',
+    answer: fn => {
+      if (fn === 'sync:heartbeat') return { apiVersion: BACKEND_API_VERSION, cloudIdle: { machineId: 'fly-1', seconds: 15 } };
+      if (fn === 'sync:pendingCommands') return pending ? [{}] : [];
+      return undefined;
+    },
+    hold: fn => fn === 'sync:takeCommand' ? take.promise : fn === 'sync:finishCommand' ? finish.promise : undefined,
+  });
+  sync.start();
+  await tick(5);
+  const create = { commandId: 'one', kind: 'create', args: { text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }, createdAt: 1 };
+  assert.equal(sync.cloudQuiet()?.delay, 15_000);
+  push([create]);
+  await tick(5);
+  assert.equal(sync.cloudQuiet(), null);
+  assert.equal(applied.length, 0);
+  take.resolve();
+  await tick(8);
+  assert.equal(applied.length, 1);
+  assert.equal(sync.cloudQuiet(), null);
+  finish.resolve();
+  await tick(8);
+  assert.equal(sync.cloudQuiet()?.generation, 1);
+  assert.equal(await sync.prepareCloudSleep(), false);
+  pending = false;
+  assert.equal(await sync.prepareCloudSleep(), true);
+  const closing = sync.stop({ bye: true });
+  push([{ ...create, commandId: 'two' }]);
+  await closing;
+  assert.equal(sync.cloudQuiet(), null);
+  assert.equal(calls.filter(c => c.fn === 'sync:takeCommand').length, 1);
 });

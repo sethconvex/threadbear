@@ -77,8 +77,12 @@ Built 28 Oct 2026 (thread 66935d23).
   menu: the server's address, each connection with Disconnect, and a form
   that makes an API key.
 - When a runner opts in to the Tasks experiment (API 141), the signed-in
-  rail adds **Tasks** at `/tasks`. It groups that runner's work by status,
-  including tasks with no project. Filter by project or tag, save a task
+  rail adds **Tasks** at `/tasks`. It lists that runner's work as the Mac's
+  Tasks page does (`web/src/task-view.ts`, a port of
+  `desktop/core/src/task_view.rs`): newest added first, done and dropped
+  hidden, subtasks folded under their parent with a count. Three menus
+  beside the add box sort it, group it and pick what shows, kept in the
+  browser's storage. Filter by project or tag, save a task
   to Backlog with optional projects and tags, or select a row for its
   history and comments. These go directly to Convex even if the runner
   is asleep. Saving or commenting leaves threads alone.
@@ -179,9 +183,12 @@ Daybreak 233). Only writes that go through count. The rates are counted in
 the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
 `X-Forwarded-For` to the caller's address itself, so a visitor can't make up
 sources; an IPv6 caller counts by its /56, and a source also has a limit
-across all pages. A self-hosted backend needs a proxy in front that does the
-same: without one a client's header passes through, and with no forwarded
-address at all every visitor counts as one source.
+across all pages. Self-hosted deployments count all visitors as one source
+by default. Set `ARTIFACT_TRUST_PROXY=1` only if every request passes
+through a proxy that replaces `X-Forwarded-For` with the caller's address.
+A missing address always counts against the shared limit. This also
+applies to signed-in page loads and access requests. Visitors sharing
+an address share one pending request per private page.
 
 ## Sharing
 

@@ -1486,3 +1486,33 @@ fn icon_is_averaged_down_to_its_drawn_pixels() {
     let whole = super::decode(&bytes, &renderer, None).unwrap();
     assert_eq!(whole.image.size(0).width.0, 256);
 }
+
+/// Four web fetches at once; a fifth waits and gets the first turn given
+/// back, and a wait given up on after its turn came passes it on.
+#[test]
+fn web_turns_are_shared_four_at_a_time() {
+    use futures::FutureExt as _;
+    use std::future::Future as _;
+    let held: Vec<WebTurn> = (0..WEB_FETCHES_AT_ONCE)
+        .map(|_| WebTurn::take().now_or_never().expect("a free turn"))
+        .collect();
+    let mut fifth = Box::pin(WebTurn::take());
+    let mut sixth = Box::pin(WebTurn::take());
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(fifth.as_mut().poll(&mut cx).is_pending());
+    assert!(sixth.as_mut().poll(&mut cx).is_pending());
+    let mut held = held;
+    drop(held.pop());
+    // The fifth was first: it gets the turn, and drops its wait unpolled.
+    drop(fifth);
+    // So the turn went on to the sixth.
+    let sixth = match sixth.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(turn) => turn,
+        std::task::Poll::Pending => panic!("the turn was lost"),
+    };
+    drop(sixth);
+    drop(held);
+    assert_eq!(web_turns().busy, 0);
+    assert!(web_turns().waiting.is_empty());
+}

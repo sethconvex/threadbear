@@ -4,6 +4,7 @@
 // progress, Waiting, To do, and the closed ones last, each top-level task
 // with its subtasks nested under it whatever their own status. No React
 // here, so the tests can run it bare.
+import { linkWords } from './format.ts';
 import { showsWorking, waitStateOf, type ThreadRow } from './sections.ts';
 
 export type TaskState = 'todo' | 'doing' | 'waiting' | 'done' | 'dropped';
@@ -27,10 +28,16 @@ export type ProjectTask = {
   threadIds: string[];
   order: number;
   rev: number;
+  priority?: 'urgent' | 'high' | 'medium' | 'low';
+  due?: string;
+  // Who added it.
+  by?: 'you' | 'agent' | 'librarian';
+  createdAt?: string;
+  updatedAt?: string;
 };
 
 export type Status = 'needsYou' | 'doing' | 'waiting' | 'todo' | 'upNext' | 'backlog' | 'done' | 'dropped';
-const STATUS_ORDER: Status[] = ['needsYou', 'doing', 'waiting', 'upNext', 'todo', 'backlog', 'done', 'dropped'];
+export const STATUS_ORDER: Status[] = ['needsYou', 'doing', 'waiting', 'upNext', 'todo', 'backlog', 'done', 'dropped'];
 
 export const HEADINGS: Record<Status, string> = {
   needsYou: 'Needs you',
@@ -58,11 +65,14 @@ export function threadLive(r: ThreadRow): ThreadLive {
 }
 
 // How a task shows: its stored state, raised by what its threads are doing. A
-// question, a task on Mike, or one whose thread waits on him, needs him.
+// question, a task on Mike, or one whose thread waits on him, needs him; a
+// question or task on Mike whose thread is running is in progress till it stops.
 export function statusOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): Status {
   if (t.state === 'done' || t.state === 'dropped') return t.state;
   const lives = t.threadIds.map(live);
-  if (t.type === 'question' || t.owner?.kind === 'you' || lives.includes('needsYou')) return 'needsYou';
+  if (lives.includes('needsYou')) return 'needsYou';
+  const onMike = t.type === 'question' || t.owner?.kind === 'you';
+  if (onMike) return lives.includes('running') ? 'doing' : 'needsYou';
   if (t.state === 'doing' || lives.includes('running')) return 'doing';
   if (t.state === 'waiting') return 'waiting';
   return 'todo';
@@ -142,6 +152,27 @@ export const TASK_TITLE_MAX = 80;
 
 // A title as the server keeps it: one line, no closing full stop.
 export const cleanTitle = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+
+// Save as task on a Done card's follow-up (phone:createTask's details and
+// threadId, API 147): a backend before it would refuse them, so the button
+// shows only from 147.
+const SAVE_FOLLOW_UP_API = 147;
+export const canSaveFollowUps = (apiVersion: number | undefined) => apiVersion !== undefined && apiVersion >= SAVE_FOLLOW_UP_API;
+
+// A follow-up's title as Save as task fills it in: its link words on one
+// line, cut at the last word that fits the title's limit, without the
+// comma or dash it ended on. One word longer than the limit is cut short.
+export function followUpTitle(text: string): string {
+  const words = cleanTitle(linkWords(text));
+  if (words.length <= TASK_TITLE_MAX) return words;
+  const bare = (s: string) => s.replace(/[\s,;:.\u2013\u2014-]+$/, '');
+  // The word before each space, from the last that could fit back.
+  for (let space = words.lastIndexOf(' ', TASK_TITLE_MAX + 1); space > 0; space = words.lastIndexOf(' ', space - 1)) {
+    const cut = bare(words.slice(0, space));
+    if (cut && cut.length <= TASK_TITLE_MAX) return cut;
+  }
+  return words.slice(0, TASK_TITLE_MAX);
+}
 
 // A task on its way: shown at once as a row with no number, until the live
 // list has the one the server made (`id`, once it answers).

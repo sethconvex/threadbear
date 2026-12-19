@@ -239,9 +239,8 @@ export async function dropScheduled(runner: Pick<Runner, 'dropScheduled' | 'has'
 
 export type PeerClient = Pick<RunnerClient, 'call' | 'onNotification' | 'waitClosed' | 'close'>;
 
-type ProjectWaitReport = { thread: ThreadSummary; turnId: string; timer: ReturnType<typeof setTimeout> };
 // abandoned: a startup attempt that failed, whose word counts for nothing.
-type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
+type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
 
 export type PeersDeps = {
   home: string;
@@ -253,7 +252,6 @@ export type PeersDeps = {
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
   registryKey?: string;
-  projectWaitReport?: (thread: ThreadSummary, turnId: string) => void;
   // Whenever what status() says changes (runner.updates, main.ts).
   onChange?: () => void;
   // Stops the process groups a dead draining runner left.
@@ -306,7 +304,6 @@ type Failure = { msg: string; extra: Record<string, unknown> };
 // between attempts.
 const ATTEMPT_MS = 10_000;
 const RETRY_MS = 200;
-const PROJECT_WAIT_REPORT_MS = 5_000;
 
 export class Peers {
   private deps: PeersDeps;
@@ -317,7 +314,6 @@ export class Peers {
   private arriving = new Set<string>();
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private closing = false;
-  private settlingProjectWaits = true;
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
   // and the threads they're for.
   private deferring?: (() => void)[];
@@ -352,7 +348,7 @@ export class Peers {
     // A thread that comes across meanwhile is taken in only once startup
     // goes ahead (startAdopting, after Runner.start): waiting on one runner
     // may end in giving up, and a turn started here then would die with this
-    // process; and before start, schedule ceilings and coordinators aren't
+    // process; and before start, schedule ceilings aren't
     // set up. It's kept, so start leaves it to adopt.
     this.deferring = [];
     this.cameAcross.clear();
@@ -446,11 +442,11 @@ export class Peers {
       connecting.then((c) => c.close(), () => {});
       return { msg: 'could not reach a draining runner', extra: { pid: info.pid, port: info.port, error: String(e) } };
     }
-    const peer: Peer = { info, client, threads: new Map(), projectWaits: new Map(), gone: false };
+    const peer: Peer = { info, client, threads: new Map(), gone: false };
     // Before any call, so nothing it says in between is missed.
     const unlisten = client.onNotification((method, params) => this.onNotification(peer, method, params));
     try {
-      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', this.deps.projectWaitReport ? { projectWaitReports: true } : {}), left());
+      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', {}), left());
       peer.info = { ...info, threads: hello.threads, version: hello.version ?? info.version, release: hello.release ?? info.release };
       const keeps = new Set(hello.threads);
       // Taken as the reply is read (client.ts's `first`), not when this
@@ -475,8 +471,6 @@ export class Peers {
       // A thread it handed over to this attempt is on disk, let go, and
       // the next attempt's hello leaves it out: Runner.start loads it.
       peer.abandoned = true;
-      for (const report of peer.projectWaits.values()) clearTimeout(report.timer);
-      peer.projectWaits.clear();
       unlisten();
       client.close();
       return { msg: 'could not take over from a draining runner', extra: { pid: info.pid, error: String(e) } };
@@ -503,7 +497,6 @@ export class Peers {
       case 'drain.handedOver': {
         const threadId = String(params?.threadId ?? '');
         if (!peer.threads.delete(threadId)) return;
-        this.finishProjectWait(peer, threadId);
         this.deps.log.info('a thread came across from the draining runner', { threadId, pid: peer.info.pid });
         // Loads it from disk; its thread.updated goes out from here.
         if (this.deferring) this.cameAcross.set(threadId, peer);
@@ -516,11 +509,6 @@ export class Peers {
       case 'drain.usage':
         if (typeof params?.accountId === 'string' && params.reading) this.deps.usage?.(params.accountId, params.reading);
         return;
-      case 'drain.projectWait':
-        if (typeof id === 'string' && typeof params.turnId === 'string' && typeof params.waiting === 'boolean') {
-          this.finishProjectWait(peer, id, params.turnId, params.waiting);
-        }
-        return;
       case 'thread.updated': {
         if (typeof id !== 'string' || !peer.threads.has(id)) return;
         const thread = marked(params.thread);
@@ -531,19 +519,10 @@ export class Peers {
       case 'thread.event': {
         const thread = typeof id === 'string' ? peer.threads.get(id) : undefined;
         if (!thread) return;
-        if (params.projectWaitPending === true) {
-          const { event } = params as Extract<Notification, { method: 'thread.event' }>['params'];
-          const turnId = event?.type === 'turn.completed' && event.outcome === 'completed' && event.needs !== 'you' ? event.turnId : undefined;
-          const pending = this.settlingProjectWaits && this.deps.projectWaitReport && typeof turnId === 'string';
-          if (pending) this.keepProjectWait(peer, thread, turnId);
-          this.deps.runner.publish({ method, params: { threadId: thread.id, event }, ...(pending && { projectWaitPending: true }) });
-          return;
-        }
         break;
       }
       case 'thread.deleted':
         if (typeof id !== 'string' || !peer.threads.delete(id)) return;
-        this.finishProjectWait(peer, id);
         // A thread here may be waiting on it (end_turn's waitFor).
         this.deps.runner.waitedOnDeleted(id);
         this.deps.onChange?.();
@@ -557,36 +536,6 @@ export class Peers {
     this.deps.runner.publish({ method, params } as Notification);
   }
 
-  private keepProjectWait(peer: Peer, thread: ThreadSummary, turnId: string): void {
-    if (peer.projectWaits.get(thread.id)?.turnId === turnId) return;
-    this.finishProjectWait(peer, thread.id);
-    const timer = setTimeout(() => this.finishProjectWait(peer, thread.id, turnId), PROJECT_WAIT_REPORT_MS);
-    timer.unref();
-    peer.projectWaits.set(thread.id, { thread, turnId, timer });
-  }
-
-  private finishProjectWait(peer: Peer, threadId: string, turnId?: string, waiting = false): void {
-    const report = peer.projectWaits.get(threadId);
-    if (!report || (turnId !== undefined && turnId !== report.turnId)) return;
-    peer.projectWaits.delete(threadId);
-    clearTimeout(report.timer);
-    if (waiting) return;
-    this.adoptWhenStarted(() => {
-      if (peer.abandoned) return;
-      try {
-        this.deps.projectWaitReport?.(report.thread, report.turnId);
-      } catch (e) {
-        this.deps.log.error('could not report a completed project turn', { threadId, error: String(e) });
-      }
-    });
-  }
-
-  // Keep any unresolved report before this primary shuts down its coordinator.
-  finishProjectWaits(): void {
-    this.settlingProjectWaits = false;
-    for (const peer of this.peers.values()) for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
-  }
-
   // The connection closed. A runner that has handed everything over exits
   // and leaves nothing to do; one that died with threads still on it left
   // them mid-turn, so they're adopted as after a crash.
@@ -594,7 +543,6 @@ export class Peers {
     if (this.closing || peer.gone) return;
     peer.gone = true;
     const left = [...peer.threads.keys()];
-    for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
     // Neither its nor here yet until they're taken in below: arriving() says
     // so, or the mirror would take their rows (and messages) for stale.
     for (const id of left) this.arriving.add(id);
@@ -927,7 +875,6 @@ export class Peers {
   }
 
   close(): void {
-    this.finishProjectWaits();
     this.closing = true;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();

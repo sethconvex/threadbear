@@ -43,9 +43,10 @@ impl Threadbear {
     }
 
     pub(crate) fn render_ready_tasks(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pressing = self.task_badge_rules();
         let mut matches: Vec<_> = self
             .ready_tasks()
-            .filter(|t| self.tasks.page.matches(t, self.task_status(t)))
+            .filter(|t| self.tasks.page.matches(t, self.task_status(t), &pressing))
             .cloned()
             .collect();
         if matches.is_empty() {

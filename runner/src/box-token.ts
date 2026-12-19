@@ -119,7 +119,7 @@ export class BoxTokenWatch {
         rememberToken(got.token);
         if (this.o.held()) return this.arm(this.o.everyMs ?? TOKEN_POLL_MS);
         if (got.setAt > this.own()) {
-          writeBoxToken(this.o.claudeDir, got.token);
+          writeBoxToken(this.o.home, this.o.claudeDir, got.token);
           setTokenSetAt(this.o.home, got.setAt);
         }
         this.o.log.info('box: a newer cloud token is set; carrying on', { setAt: got.setAt });

@@ -18,6 +18,9 @@ export const TASK_LINK_TITLE_MAX = 120;
 export const TASK_LINK_URL_MAX = 500;
 export const TASK_PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const;
 export const TASK_KINDS = ['feature', 'bug', 'chore'] as const;
+// The fields the New task box can leave for the runner's model to fill in
+// (tasks.create's and phone:createTask's autoFields, task-autofill.ts).
+export const TASK_AUTO_FIELDS = ['title', 'list', 'priority', 'projects', 'tags', 'due', 'kind'] as const;
 // A project's or a thread's id, or a person owner's name.
 export const TASK_REF_MAX = 200;
 // createdAt, updatedAt, closedAt and due: ISO times.

@@ -194,6 +194,10 @@ struct DoneCard: View {
     var nextPick: String? = nil
     var nextSuggested: Int? = nil
     var looseEnds: [PhoneLooseEnd] = []
+    /// The Tasks strip (DoneTaskRows), its ticks going to the runner one at a time.
+    var tasks: DoneTaskRows? = nil
+    var tasksBusy = false
+    var tick: (DoneTaskTick) -> Void = { _ in }
     var openThread: @MainActor (String) -> Void = { _ in }
     @Binding var picked: Set<Int>
     /// The ticked ones are on their way: Send spins, and nothing more to press.
@@ -202,6 +206,11 @@ struct DoneCard: View {
     var archived = false
     var send: () -> Void
     var archive: () -> Void
+    /// Save as task on each follow-up row, as the Mac's, when that runner
+    /// has Tasks on (SaveTaskSheet): its own button, so it never ticks the row.
+    var saveTask: ((Int) -> Void)? = nil
+    /// What each row saved as ("Saved as #143 in Threadbear"), for this card.
+    var savedAs: [Int: String] = [:]
     @State private var tickTaps = 0
     @State private var sendTaps = 0
 
@@ -220,46 +229,69 @@ struct DoneCard: View {
                 .buttonStyle(.bordered)
                 .tint(.secondary)
                 .controlSize(.small)
+                // A Tasks tick still on its way goes first: archiving now could close a task it unticked.
+                .disabled(tasksBusy)
                 .accessibilityLabel(archived ? "Back to the inbox" : "Archive")
             }
             if !looseEnds.isEmpty { looseEndsList }
+            if let tasks, !tasks.isEmpty { tasksList(tasks) }
             if !next.isEmpty {
                 Text(pickOne ? "Or pick one" : "Or carry on").font(.footnote).foregroundStyle(.secondary)
-                ForEach(Array(next.enumerated()), id: \.offset) { index, step in
+                ForEach(next.indices, id: \.self) { index in
+                    let step = next[index]
                     let ticked = picked.contains(index)
                     let suggested = pickOne && nextSuggested == index
-                    Button {
-                        tickTaps += 1
-                        if ticked {
-                            picked.remove(index)
-                        } else if pickOne {
-                            picked = [index]
-                        } else {
-                            picked.insert(index)
-                        }
-                    } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Image(systemName: ticked ? (pickOne ? "largecircle.fill.circle" : "checkmark.circle.fill") : "circle")
-                                .foregroundStyle(ticked ? Color.accentColor : .secondary)
-                                .contentTransition(.symbolEffect(.replace))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(step).multilineTextAlignment(.leading)
-                                if suggested {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(AsksCard.recommendedStar)
-                                        Text("Recommended").font(.caption).foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Button {
+                            tickTaps += 1
+                            if ticked {
+                                picked.remove(index)
+                            } else if pickOne {
+                                picked = [index]
+                            } else {
+                                picked.insert(index)
+                            }
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Image(systemName: ticked ? (pickOne ? "largecircle.fill.circle" : "checkmark.circle.fill") : "circle")
+                                    .foregroundStyle(ticked ? Color.accentColor : .secondary)
+                                    .contentTransition(.symbolEffect(.replace))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(AskAnswer.linkWords(step)).multilineTextAlignment(.leading)
+                                    if suggested {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(AsksCard.recommendedStar)
+                                            Text("Recommended").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if let saved = savedAs[index] {
+                                        Text(saved).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
+                                Spacer(minLength: 0)
                             }
-                            Spacer(minLength: 0)
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityAddTraits(ticked ? .isSelected : [])
+                        if let saveTask {
+                            Button { saveTask(index) } label: {
+                                Image(systemName: "checklist")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 30, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            // Plain, so it stays grey like the Mac's rather than the accent.
+                            .buttonStyle(.plain)
+                            .help("Save as task")
+                            .accessibilityLabel("Save as task")
+                            .accessibilityHint("Adds it to Backlog without sending it")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(busy)
-                    .accessibilityAddTraits(ticked ? .isSelected : [])
                 }
-                if !picked.isEmpty {
+                if next.indices.contains(where: picked.contains) {
                     Button {
                         sendTaps += 1
                         send()
@@ -275,6 +307,46 @@ struct DoneCard: View {
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .sensoryFeedback(.selection, trigger: tickTaps)
         .sensoryFeedback(.impact(weight: .light), trigger: sendTaps)
+    }
+
+    /// The card with Save as task on its rows (nil for none).
+    func savingTasks(_ save: ((Int) -> Void)?, savedAs: [Int: String]) -> DoneCard {
+        var card = self
+        card.saveTask = save
+        card.savedAs = savedAs
+        return card
+    }
+
+    /// As the Mac's: the tasks that close with the thread.
+    /// The words wrap; what it'll do stays at the right.
+    private func tasksList(_ tasks: DoneTaskRows) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Tasks").font(.footnote).foregroundStyle(.secondary)
+            ForEach(tasks.closes) { c in
+                Button {
+                    tickTaps += 1
+                    tick(DoneTaskTick(.close(taskId: c.taskId), on: !c.on))
+                } label: {
+                    taskRow(ticked: c.on, words: c.words, state: c.state)
+                }
+                .buttonStyle(.plain)
+                .disabled(tasksBusy)
+                .accessibilityHint(c.tip)
+                .accessibilityAddTraits(c.on ? .isSelected : [])
+            }
+        }
+    }
+
+    private func taskRow(ticked: Bool, words: String, state: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: ticked ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(ticked ? Color.accentColor : .secondary)
+                .contentTransition(.symbolEffect(.replace))
+            Text(words).multilineTextAlignment(.leading)
+            Spacer(minLength: 8)
+            Text(state).font(.caption).foregroundStyle(.secondary).fixedSize()
+        }
+        .contentShape(Rectangle())
     }
 
     /// Open ones first, then the check-ins, each with its time.
@@ -336,52 +408,6 @@ struct WorkedView: View {
     }
 }
 
-/// "6 min later · Mine the repo finished": a thin rule with the wait in the
-/// middle, before a turn the agent started by itself (TurnGap). Quiet, like
-/// a chat app's day divider, as on the Mac.
-/// "Moved to alex@example.org: mike@example.net hit its 5-hour limit, back
-/// at 11:30 am.": the runner's line when a thread's login ran out and it
-/// moved to another or is waiting for room. Quiet and centred, as on the
-/// Mac, and on as many lines as it needs.
-struct LoginNoteView: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.tertiary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2)
-    }
-}
-
-struct GapView: View {
-    let gap: TurnGap
-
-    var body: some View {
-        HStack(spacing: 10) {
-            rule
-            Text(gap.label)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-            rule
-        }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var rule: some View {
-        Rectangle()
-            .fill(.quaternary)
-            .frame(height: 1 / UIScreen.main.scale)
-            .frame(minWidth: 24)
-    }
-}
-
 /// What a turn's working is made of, in its fold or a work: link's sheet.
 struct WorkedItems: View {
     let worked: WorkedTurn
@@ -402,8 +428,8 @@ struct WorkedItems: View {
                     }
                 case let .tools(run): ToolRunView(items: run)
                 case let .worked(inner): WorkedView(worked: inner)
-                case let .gap(gap): GapView(gap: gap)
-                case let .note(note): LoginNoteView(text: note.text)
+                case let .gap(gap): NoteRow(gap: gap)
+                case let .note(note): NoteRow(note: note)
                 }
             }
         }
@@ -413,11 +439,13 @@ struct WorkedItems: View {
 /// Buttons that wrap onto the next line when they don't fit.
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
+    /// Between lines, when it isn't `spacing`.
+    var lineSpacing: CGFloat?
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let rows = arrange(proposal.width ?? .infinity, subviews)
         let width = rows.map { $0.width }.max() ?? 0
-        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
+        let height = rows.reduce(0) { $0 + $1.height } + (lineSpacing ?? spacing) * CGFloat(max(0, rows.count - 1))
         return CGSize(width: proposal.width ?? width, height: height)
     }
 
@@ -430,7 +458,7 @@ struct FlowLayout: Layout {
                 subviews[i].place(at: CGPoint(x: x, y: y), proposal: .init(width: min(size.width, bounds.width), height: size.height))
                 x += min(size.width, bounds.width) + spacing
             }
-            y += row.height + spacing
+            y += row.height + (lineSpacing ?? spacing)
         }
     }
 

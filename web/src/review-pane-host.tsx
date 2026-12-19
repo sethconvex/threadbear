@@ -30,7 +30,7 @@ const STOPPED: Record<Stopped, string> = {
 const STOPPED_ALL = "This review's pages were stopped because reviews froze or overran several times.";
 
 type PaneSync = {
-  review: DesignReview;
+  review: DesignReview & { tabbed?: boolean };
   pictures: HostPicture[];
   theme: 'dark' | 'light';
   /** The app's own colours, so the page sits in the pane without a seam. */
@@ -113,6 +113,7 @@ function Shot(props: {
   index: number;
   shot: ReviewShot;
   count: number;
+  positions?: Map<string, number>;
   pictures: Map<string, HostPicture>;
   marksOn: boolean;
   liveHtml: boolean;
@@ -131,7 +132,14 @@ function Shot(props: {
   const [decoded, setDecoded] = useState({ w: 0, h: 0 });
   const width = pic?.width || decoded.w;
   const height = pic?.height || decoded.h;
-  const [started, setStarted] = useState(false);
+  // Preserve a paused frame across question changes, without retaining
+  // hidden players or allowing a clip to keep playing on another tab.
+  const { positions } = props;
+  const [resumeAt] = useState(() => positions?.get(shot.src) ?? 0);
+  const [started, setStarted] = useState(resumeAt > 0);
+  const resumePlayback = (el: HTMLMediaElement) => {
+    if (resumeAt > 0 && resumeAt < el.duration) el.currentTime = resumeAt;
+  };
   const [frameLoaded, setFrameLoaded] = useState(false);
   const [sound, setSound] = useState({ playing: false, time: 0, duration: 0 });
   const box = useRef<HTMLDivElement>(null);
@@ -174,9 +182,13 @@ function Shot(props: {
 
   const take = useCallback(
     (el: HTMLMediaElement | null) => {
+      if (!el && media.current && positions) {
+        positions.set(shot.src, media.current.currentTime);
+        media.current.pause();
+      }
       media.current = el;
     },
-    [],
+    [positions, shot.src],
   );
   const start = () => {
     stopPlaying();
@@ -334,7 +346,8 @@ function Shot(props: {
             className="rp-video"
             src={mediaUrl}
             controls
-            autoPlay
+            autoPlay={resumeAt === 0}
+            onLoadedMetadata={(e) => resumePlayback(e.currentTarget)}
             loop
             playsInline
             onPlay={() => nowPlaying(true)}
@@ -367,6 +380,7 @@ function Shot(props: {
                 onTime(index, e.currentTarget.currentTime);
               }}
               onLoadedMetadata={(e) => {
+                resumePlayback(e.currentTarget);
                 const d = e.currentTarget.duration;
                 setSound((s) => ({ ...s, duration: Number.isFinite(d) ? d : 0 }));
               }}
@@ -470,6 +484,7 @@ function Pane({ state }: { state: PaneSync }) {
   const option: ReviewOption | undefined = state.review.options[state.option];
   const pictures = useMemo(() => new Map(state.pictures.map((p) => [p.src, p])), [state.pictures]);
   const scroller = useRef<HTMLDivElement>(null);
+  const [positions] = useState(() => new Map<string, number>());
   const at = useRef({ shot: 0, times: new Map<number, number>() });
   const said = useRef('');
 
@@ -566,6 +581,7 @@ function Pane({ state }: { state: PaneSync }) {
       index={i}
       shot={shot}
       count={option.shots.length}
+      positions={state.review.tabbed ? positions : undefined}
       pictures={pictures}
       marksOn={state.marks}
       liveHtml={state.liveHtml}
@@ -611,7 +627,7 @@ function App() {
       delete host.__tbCanvas;
     };
   }, []);
-  return state ? <Pane state={parked ? { ...state, liveHtml: false } : state} /> : null;
+  return state ? <Pane key={state.review.id} state={parked ? { ...state, liveHtml: false } : state} /> : null;
 }
 
 const root = document.getElementById('root');

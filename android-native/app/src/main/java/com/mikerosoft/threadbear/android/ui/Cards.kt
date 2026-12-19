@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.mikerosoft.threadbear.kit.ApprovalOption
+import com.mikerosoft.threadbear.kit.AskAnswer
 import com.mikerosoft.threadbear.kit.LooseEnds
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneAsk
@@ -424,7 +425,7 @@ fun DoneCard(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(step, style = MaterialTheme.typography.bodyLarge)
+                        Text(AskAnswer.linkWords(step), style = MaterialTheme.typography.bodyLarge)
                         if (suggested) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Line.StarFilled, null, Modifier.size(11.dp), tint = Color(0xFFDBB354))

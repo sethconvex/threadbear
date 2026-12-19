@@ -10,14 +10,50 @@ backend. It opens them through its own runner and the backend ("Other
 runners' threads through the backend", below). Runners never talk to each
 other, and the app never connects to another Mac.
 
+### Personal cloud runner
+
+The [Fly trial](../cloud-runner.md) uses one ordinary runner with a key of
+its own. The owner opts in for a specific deployment, runner key, machine
+and volume. The backend's other-runners lists can include `wakeUntil` (UTC
+milliseconds). Until then the Mac can send work even if the runner has
+stopped reporting a heartbeat. Keep `lastSeenAt` as reported. An older
+client ignores the deadline and an older server omits it.
+
+An explicit create, message, reply to an approval or review, or button
+press from a user can start the machine. Agent sends and creates wait for a
+start. Reads, automatic runner selection and commands
+such as marking a thread seen are not requests for compute. A pending command
+is the reason to wake. Check it again before starting, including who sent
+it, which runner owns the thread and whether the enrolled runner key is
+still live. A command the runner has taken follows the ordinary delivery
+rules. If the backend cannot reach the machine, it can fail a still pending
+command without leaving a second copy to run later.
+
+Only the enrolled runner's heartbeat can return
+`cloudIdle: { machineId: string, seconds: number }`. Older runners ignore
+that field. A matching Fly machine can exit once the entire runner has been
+idle for the interval. It must finish active turns, hooks, commands and
+background tasks, flush changes and check for pending work. Stop accepting
+commands before yielding to shutdown. A message committed after that check
+remains pending for the next boot. The backend checks the machine again
+while the command waits. Record machine transitions privately for usage
+estimates. Keep these times separate from heartbeat freshness. At startup
+and after shutdown, Convex reads recent Fly events for the enrolled
+machine. Count each complete interval between a start and stop or a stop
+and start once. A gap in this history is unknown. A delayed read covers a crash or a slow stop.
+The private usage query has no effect on power.
+
+For this machine the supervisor is Fly. A clean idle exit or an operator
+stop leaves it off. A crash can be retried up to three times in five
+minutes, including when the command is already taken. On restart the runner
+uses the conversation saved on disk. Never requeue a taken command just
+because the runner disappeared. It may have acted before the crash.
+
 - **The sidebar table.** With a backend of API 12, each runner keeps one
   `threadIndex` row per thread there: `threadId, title, cwd, accountId,
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
-  permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
-  the thread to its project home; ignored when malformed. It remains on the
-  relay summary when that thread opens.)
+  permissionMode?`
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
@@ -70,8 +106,9 @@ type RemoteThreads = {
 }
 type RemoteRunner = {
   id: string, name: string, icon?: string  // as RunnerInfo
-  online: boolean      // heard from in the last 3 minutes, or a box that
-                       // a message reaches (box, below)
+  online: boolean      // heard from in the last 3 minutes, a personal cloud
+                       // runner within wakeUntil, or a reachable box (below)
+  wakeUntil?: number   // relay waits up to 100 s for work during a cold start
   lastSeenAt: string
   followProblem?: string
   box?: { state: string, waiting?: true, unreachable?: true, unsure?: true,
@@ -114,7 +151,7 @@ type VirtualRunner = { id: string, name: string, provider: string }
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt?, coordinatorProjectId?: string,
+  archivedAt?,
   starredAt?, startedBy?, asked?, keywords?, permissionMode?, waitState?, moving?,
   modelInUse?, effort?, effortInUse? }
 ```

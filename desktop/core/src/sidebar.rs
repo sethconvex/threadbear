@@ -1668,6 +1668,7 @@ mod tests {
             text: "Look at the nightly run".into(),
             thread_id: None,
             at: at.map(String::from),
+            pr: None,
         };
         assert_eq!(
             loose_end_line(&end("booked", Some("2026-11-12T22:30:00Z")), &now),

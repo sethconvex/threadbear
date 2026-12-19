@@ -228,8 +228,6 @@ test('a fresh thread opening with a PR link another thread worked on hears of it
 test('cross-thread eligibility and title normalization filter out excluded threads', () => {
   assert.equal(normalizeSiblingTitle('Omi improvement sweep (6 Dec)'), normalizeSiblingTitle('Omi improvement sweep (5 Dec)'));
   assert.equal(isEligibleSiblingRecord({ title: 'Review: Fix bug', cwd: '/repo' }), false);
-  assert.equal(isEligibleSiblingRecord({ title: 'Threadbear coordinator', cwd: '/repo' }), false);
-  assert.equal(isEligibleSiblingRecord({ title: 'Helper', cwd: '/data/coordinators/p_1' }), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Tainted', cwd: '/repo', outside: { source: 'email', since: '2026-12-06T00:00:00Z' } }), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Private', cwd: '/secret/app' }, (c) => c.startsWith('/secret')), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Normal thread', cwd: '/repo' }), true);

@@ -175,8 +175,12 @@ function threadbearTitle(tool: string, input: Record<string, unknown>): string {
       return 'Unpin a highlight';
     case 'list_threads':
       return str(input.query) ? `Search threads: ${firstLine(str(input.query), 80)}` : 'List threads';
-    case 'read_thread':
-      return id ? `Read thread ${id}` : 'Read this thread';
+    case 'read_thread': {
+      const from = typeof input.fromSeq === 'number' ? ` from #${input.fromSeq}` : '';
+      return id ? `Read thread ${id}${from}` : `Read this thread${from}`;
+    }
+    case 'search_threads':
+      return `Search every thread for ${firstLine(str(input.query), 80)}`;
     case 'list_accounts':
       return 'List accounts';
     case 'create_thread':
@@ -194,7 +198,8 @@ function threadbearTitle(tool: string, input: Record<string, unknown>): string {
     case 'remember':
       return `Remember: ${firstLine(str(input.hook) || str(input.topic), 80)}`;
     case 'propose_rule':
-      return `Propose a rule${str(input.topic).trim() ? ` for topic ${firstLine(str(input.topic), 40)}` : ''}: ${firstLine(str(input.rule), 80)}`;
+      // With `replaces`: a rule in place of those lines, or the lines taken out.
+      return `Propose ${![input.replaces].flat().some(Boolean) ? 'a rule' : str(input.rule).trim() ? 'a revised rule' : 'removing a rule'}${str(input.topic).trim() ? ` for topic ${firstLine(str(input.topic), 40)}` : ''}: ${firstLine(str(input.rule).trim() || str([input.replaces].flat()[0]), 80)}`;
     default:
       return `threadbear: ${tool}`;
   }

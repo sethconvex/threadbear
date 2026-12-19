@@ -18,6 +18,7 @@ import { NEW_WATCH, inboxStep, type Sleeper } from '../inbox-empty.ts';
 import { sectionOf } from '../wait-state.ts';
 import crypto from 'node:crypto';
 import { providerName } from '../providers.ts';
+import { COUNCIL_ANSWER_CHARS } from '../council.ts';
 import { LAB_REVIEW_REPLY_CHARS, addVerdict, addVerdicts, answerEach, findingLine, panelWake, reviewEdits } from './lab-review.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { listWatchWaits } from './event-watches.ts';
@@ -478,7 +479,8 @@ export const hibernationPart = {
   // its reply, then any thread waiting on it hears.
   markFinished(this: Runner, st: ThreadState, lastText: string | undefined, turnOutside?: string, completedReview = false): void {
     // A review's findings are the point, so more of them go across.
-    const max = st.rec.reviewOf ? LAB_REVIEW_REPLY_CHARS : WAIT_FOR_REPLY_CHARS;
+    // And a council seat's answer is the whole of what it was asked for.
+    const max = st.rec.reviewOf ? LAB_REVIEW_REPLY_CHARS : st.rec.councilOf ? COUNCIL_ANSWER_CHARS : WAIT_FOR_REPLY_CHARS;
     let reply = lastText?.trim() ?? '';
     if (!reply) {
       try {
@@ -537,12 +539,17 @@ export const hibernationPart = {
 
   reconcileWaitsOf(this: Runner, st: ThreadState): void {
     if (st.rt.deleted) return;
+    // A council it asked for, or sits on (runner/council.ts).
+    if (st.rec.council || st.rec.councilOf) this.reconcileCouncil(st);
     this.promoteLegacyReview(st);
     if (st.rec.pendingReview?.length) this.reconcilePendingReview(st);
     const waits = st.rec.waitingOn;
     if (!waits || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return;
     // Review waits are reconciled and delivered through pendingReview above.
     if (waits.every((w) => w.review)) return;
+    // A council's seats wake nobody as they finish: the council reads
+    // their answers itself and ends the wait (reconcileCouncil, above).
+    if (waits.some((w) => w.council)) return;
     for (const w of waits) {
       if (w.done) continue;
       const t = this.threads.get(w.threadId);
@@ -1033,7 +1040,7 @@ export const hibernationPart = {
     let n = elsewhere;
     for (const st of this.threads.values()) {
       const { rec } = st;
-      if (rec.coordinatorHelperFor || rec.archivedAt || rec.starredAt) continue;
+      if (rec.archivedAt || rec.starredAt) continue;
       const state = st.rt.waitState ?? this.summary(st).waitState;
       if (state && sectionOf(state, false) === 'inbox') n++;
     }

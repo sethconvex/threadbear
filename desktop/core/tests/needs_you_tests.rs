@@ -51,7 +51,7 @@ fn ticks(values: &[i64]) -> BTreeSet<i64> {
 }
 
 #[test]
-fn testCoordinatorKeepsItsOpenCardOnABackgroundWake() {
+fn testCarriedAsksKeepTheOpenCardOnABackgroundWake() {
     let asks = json!([{"action": "Which room?", "taskId": "room", "options": ["Blue", "Red"]}]);
     let carried = event_turn(
         6,
@@ -408,6 +408,23 @@ fn testLooseEndsGoOnTheirOwnDoneCard() {
             .as_deref(),
         Some("b")
     );
+    // An unmerged PR's chip, when the runner says it; an odd one is the words.
+    let pr = LooseEnds::decode(&json!({"seq": 1, "ends": [
+        {"kind": "unmerged", "text": "PR #59 in csd isn't merged", "url": "https://github.com/o/csd/pull/59", "label": "csd #59", "after": "isn't merged"},
+        {"kind": "unmerged", "text": "PR #3 in x isn't merged", "url": "https://example.com/pull/3", "label": "x #3"},
+        {"kind": "unmerged", "text": "PR #4 in y isn't merged", "url": 4, "label": "y #4"}
+    ]}))
+    .expect("loose ends");
+    assert_eq!(pr.ends.len(), 3, "each still a line");
+    assert_eq!(
+        pr.ends[0].pr,
+        Some(LooseEndPr {
+            url: "https://github.com/o/csd/pull/59".into(),
+            label: "csd #59".into(),
+            after: "isn't merged".into(),
+        })
+    );
+    assert!(pr.ends[1].pr.is_none() && pr.ends[2].pr.is_none());
 }
 
 /// The thread's background work rides on its done cards, the one that
@@ -452,6 +469,13 @@ fn testLooseEndsComeOnTheSummary() {
         Some(vec![
             "4 commits it made in convex-native-v7 aren't pushed".to_owned()
         ])
+    );
+    // The row's debug text names it under the label the card draws, which
+    // the nightly parity check looks for in the dump (18 Dec: the Mac drew
+    // "Still open" and the dump said "loose ends").
+    assert_eq!(
+        RowDebug::text(model.row("ak:1").unwrap()),
+        "open, nothing needed, Still open: 4 commits it made in convex-native-v7 aren't pushed"
     );
     // A summary without it (a turn running, the experiment off) takes it away.
     let bare: threadbear_core::inbox::ThreadSummary =

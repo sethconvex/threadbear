@@ -99,20 +99,24 @@ through a patch. That is what the rest of this section holds.
   without it and says why. The rule is read once as the runner starts.
 
 **Who can change a trusted repo's patches.** Nothing below Full access
-can write a `.threadbear` folder, in any folder or worktree: not its
+may write a `.threadbear` folder, in any folder or worktree: not its
 files, and not the folder itself (making, renaming or linking one).
-Everything a patch can load is in it (below).
+Everything a patch can load is in it (below). The tools are refused it,
+and where more could write one a change is caught instead (the last
+item). A Claude shell below Full isn't confined (Mike, 17 Dec 2026): on
+Linux and Windows its whole session is such a window, but on a Mac it
+isn't, so there a shell below Full can write a patch folder without
+anything noticing. That is part of the same-user gap SECURITY.md
+accepts; in Auto, Claude's classifier is told never to write one.
 
 - Claude: in Ask, Auto and Plan an Edit, Write, MultiEdit or
   NotebookEdit into a `.threadbear` folder is denied (`inPatchFolder` and
   `PATCH_FOLDER_REFUSED` in `src/code-writes.ts`; a path starting `~` is
   checked both as home's and as a folder named `~`), as is an MCP tool that
-  isn't Threadbear's with a `.threadbear` path in its input. The
-  sandbox's `denyWrite` gets `/**/.threadbear` on a Mac (Seatbelt takes
-  the glob: a shell can't write, make, link or rename one anywhere), and
-  on Linux, where bubblewrap takes only paths, the `.threadbear` of the
-  thread's folder, each folder above it and home. A session whose
-  settings lost one doesn't start (`unsafeSecretsSandbox`).
+  isn't Threadbear's with a `.threadbear` path in its input. Its shell
+  isn't sandboxed (Mike, 17 Dec 2026): in Auto, Claude's classifier is
+  told never to write one (`src/auto-mode-rules.ts`), and on a Mac
+  nothing else stops or notices one (above).
 - Codex: below Full, a file change into a `.threadbear` folder (by its
   paths or its `grantRoot`) and an old-style patch call are declined
   (`src/adapters/codex/approvals.ts`).
@@ -123,8 +127,9 @@ Everything a patch can load is in it (below).
   (`src/patch-exposure.ts`). The runner keeps a record of the windows in
   which an agent below Full access could have written somewhere unchecked:
   each Claude edit or outside MCP call from its hook to its result (on
-  Linux and Windows the whole session below Full, as the sandbox there
-  can't name every `.threadbear` or there's none), a Codex turn from its
+  Linux and Windows a Claude session's whole time below Full, as they
+  always were; on a Mac not, as when Claude's sandbox covered its shell
+  there, so a Mac shell's write isn't caught), a Codex turn from its
   first accepted write, command, permission or outside MCP call, and an
   ACP turn from its first allowed call past reading (left open past the
   turn while background shells or subagents it started run, as a Codex
@@ -787,7 +792,7 @@ patch trust's store and rules.
   folder is in one (a thread in a submodule).
 - They load only on Full access (Daybreak 253). Their hooks run in the
   session as soon as they fire, before the next message's look at the
-  folder, and below Full the shell, which runs in Claude's sandbox, could
+  folder, and below Full the shell could
   rewrite what a hook runs (a helper, a module it imports, a link, a
   helper not there yet), so the hook would run bytes nobody trusted. So
   a thread in Ask, Auto or Plan first starts without a folder's settings
@@ -811,15 +816,15 @@ patch trust's store and rules.
   for a thread below Full is made without them too. Whatever
   a shell below Full changed is in the next look at the folder before a
   Full session loads them, so a changed or new helper waits to be trusted
-  again. This holds on every platform, as it doesn't rest on the sandbox.
+  again. This holds on every platform, as it doesn't rest on confining
+  the shell.
   A folder trusted whatever it holds (Threadbear's own checkout) is
   looked at for this too, and held the same way. Not covered: your own
   login's hooks and plugins
   load in every mode; and a shell below Full in another thread, or a
   process a shell below Full left running, can still write a folder after
   the look a Full session started from (as it can write your shell's
-  startup files: Claude's sandbox there keeps only the runner's secrets
-  and patch folders from it). A CLI started without the project source
+  startup files: nothing confines it). A CLI started without the project source
   still names the folder as an extra directory, for its CLAUDE.md, and
   loads none of its skills, agents or commands from there (CLI 2.1.346,
   13 Dec).

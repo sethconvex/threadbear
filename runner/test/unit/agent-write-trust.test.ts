@@ -302,7 +302,7 @@ function session(mode: PermissionMode, runsAsCode?: (file: string) => CodeWrite)
     exited: () => {},
   };
   const dir = tmpDir();
-  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined }).start(
+  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn }).start(
     {
       threadId: 't1',
       cwd: dir,
@@ -358,15 +358,13 @@ test("F1: the adapter sends each write with the mode it went through on, recorde
   a.state.hold = true;
   const toFull = a.s.setPermissionMode('full');
   const toAsk = a.s.setPermissionMode('ask');
-  // The sandbox change goes first, so wait for the mode change it holds.
   while (!a.state.held.length) await new Promise((r) => setImmediate(r));
   a.state.held.shift()!();
   await toFull;
   const patch = path.join(a.dir, '.threadbear', 'patches', 'p.ts');
   const out = await a.hook('w6', patch, 'bypassPermissions');
   assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', 'still Ask: the patch folder write is refused');
-  // With the native sandbox, switches are serialized and the overtaken Full
-  // one is never sent at all; without it (Windows) both were sent.
+  // Both switches went to the CLI; the second's ending is the one that counts.
   await new Promise((r) => setImmediate(r));
   if (a.state.held.length) a.state.held.shift()!();
   await toAsk;

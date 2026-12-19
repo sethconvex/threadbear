@@ -38,7 +38,7 @@ use threadbear_core::highlights as hl;
 use threadbear_core::open_policy::{self as policy, LinkKind};
 use threadbear_core::reducer::{Row, RowContent};
 use threadbear_core::reply_links::{
-    self as rules, ChromeProfile, FileLinkAction, LinkChoice, LinkMenuEntry, PeekPicture,
+    self as rules, ChromeOffer, FileLinkAction, LinkChoice, LinkMenuEntry, PeekPicture,
     WebLinkAction,
 };
 
@@ -178,29 +178,78 @@ pub(crate) fn set_pr_merge_method(method: threadbear_core::pull_requests::MergeM
     save_prefs(|p| p.pr_merge_method = Some(method.id().to_owned()));
 }
 
-// ---------------------------------------------------------------- Chrome's profiles
+// ---------------------------------------------------------------- Chrome's windows and profiles
 
-/// Chrome's open profiles, when Chrome is the default browser and running
-/// and more than one has a window: what "Open in Chrome: <profile>" lists.
-/// Read from Chrome's "Local State" each time a menu opens, as the Swift app
-/// does, since Chrome rewrites it as windows open and close.
-pub(crate) fn offered_profiles() -> Vec<ChromeProfile> {
+/// What a web link's menu offers for Chrome, when it's the default browser
+/// and running: with more than one window open, each of them (asked of
+/// Chrome as the menu opens, each named by profile from its session file);
+/// if Chrome can't be asked (its scripting not allowed yet), the profiles
+/// with a window that Chrome's "Local State" names, as before.
+pub(crate) fn offered_chrome() -> ChromeOffer {
+    // A spec's made-up windows ("Alex: PR #12 | Work: Studio", ids 1 up), as
+    // a scripted app never asks the real Chrome.
+    #[cfg(feature = "automation")]
+    if std::env::var_os("THREADBEAR_AUTOMATION").is_some() {
+        if let Ok(fake) = std::env::var("THREADBEAR_TEST_CHROME_WINDOWS") {
+            let windows = fake
+                .split(" | ")
+                .enumerate()
+                .map(|(i, w)| {
+                    let (profile, title) = w.split_once(": ").unwrap_or(("", w));
+                    rules::ChromeWindow {
+                        id: (i + 1).to_string(),
+                        title: title.to_owned(),
+                        profile: (!profile.is_empty()).then(|| profile.to_owned()),
+                        incognito: false,
+                    }
+                })
+                .collect();
+            return ChromeOffer::new(true, Some(windows), Vec::new);
+        }
+    }
     let chrome = open_gate::default_browser_app().is_some_and(|b| {
         b.bundle_id
             .as_deref()
             .is_some_and(|id| id.eq_ignore_ascii_case(rules::CHROME_BUNDLE_ID))
     }) && open_gate::is_running(rules::CHROME_BUNDLE_ID);
     if !chrome {
-        return Vec::new();
+        return ChromeOffer::Nothing;
     }
     let folder = rules::chrome_data_folder(&crate::files::home_dir());
-    let Ok(state) = std::fs::read_to_string(folder.join("Local State")) else {
-        return Vec::new();
-    };
-    rules::offered_profiles(
-        rules::chrome_profiles(&state, &folder, &|p| p.exists()),
-        true,
-    )
+    let state = std::fs::read_to_string(folder.join("Local State")).unwrap_or_default();
+    let windows = open_gate::chrome_window_listing().map(|listing| {
+        let count = listing.matches('\u{1e}').count();
+        // One window needs no profile names: its file isn't read.
+        let sessions = if count > 1 {
+            chrome_sessions(&folder, &state)
+        } else {
+            Vec::new()
+        };
+        rules::chrome_windows(&listing, &sessions)
+    });
+    ChromeOffer::new(true, windows, || {
+        rules::chrome_profiles(&state, &folder, &|p| p.exists())
+    })
+}
+
+/// Each profile's name and the windows its newest session file records
+/// (`session_window_ids`). Chrome never reuses a window's id, so an older
+/// run's file only names windows long closed.
+fn chrome_sessions(folder: &Path, local_state: &str) -> Vec<(String, Vec<i64>)> {
+    rules::chrome_profile_names(local_state)
+        .into_iter()
+        .filter_map(|(directory, name)| {
+            let newest = std::fs::read_dir(folder.join(&directory).join("Sessions"))
+                .ok()?
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("Session_"))
+                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                .max_by_key(|(modified, _)| *modified)?
+                .1;
+            let file = std::fs::read(newest).ok()?;
+            Some((name, rules::session_window_ids(&file)))
+        })
+        .collect()
 }
 
 /// The default browser's name, for "Open in Google Chrome".
@@ -421,9 +470,7 @@ impl ThreadPane {
 
     /// Whether the pane beside the transcript is this thread's: it is for
     /// the selected thread, but a sub-agent's transcript or a thread in a
-    /// panel of its own has none showing. On a project's page it's the
-    /// coordinator's (`pane_thread`): a PR link in its conversation went to
-    /// the browser until 26 Nov.
+    /// panel of its own has none showing.
     fn owns_pane(&self, cx: &App) -> bool {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return false;
@@ -812,15 +859,15 @@ fn link_menu(
             ThreadPane::row_context_menu(row.clone(), menu, pane.clone(), open, window, cx)
         }
         Some(LinkTarget::Web(url)) => {
-            let profiles = offered_profiles();
-            let entries = rules::web_link_menu(browser_name().as_deref(), &profiles, web_click());
+            let chrome = offered_chrome();
+            let entries = rules::web_link_menu(browser_name().as_deref(), &chrome, web_click());
             fill_menu(
                 menu,
                 &entries,
                 &MenuTarget {
                     pane: pane.clone(),
                     link: LinkTarget::Web(url),
-                    profiles,
+                    chrome,
                 },
                 window,
                 cx,
@@ -839,7 +886,7 @@ fn link_menu(
                 &MenuTarget {
                     pane: pane.clone(),
                     link: LinkTarget::File(file),
-                    profiles: Vec::new(),
+                    chrome: ChromeOffer::Nothing,
                 },
                 window,
                 cx,
@@ -853,7 +900,7 @@ fn link_menu(
 struct MenuTarget {
     pane: WeakEntity<ThreadPane>,
     link: LinkTarget,
-    profiles: Vec<ChromeProfile>,
+    chrome: ChromeOffer,
 }
 
 fn fill_menu(
@@ -883,6 +930,20 @@ fn fill_menu(
                     PopupMenuItem::new(title.clone())
                         .icon(crate::icons::symbol(symbol))
                         .on_click(move |_, _, cx| choose(&target, &choice, cx)),
+                );
+            }
+            LinkMenuEntry::Submenu {
+                title,
+                symbol,
+                entries,
+            } => {
+                let (entries, target) = (entries.clone(), target.clone());
+                menu = menu.submenu_with_icon(
+                    Some(crate::icons::symbol(symbol)),
+                    title.clone(),
+                    window,
+                    cx,
+                    move |sub, window, cx| fill_menu(sub, &entries, &target, window, cx),
                 );
             }
             LinkMenuEntry::Defaults { choices } => {
@@ -923,8 +984,17 @@ fn choose(target: &MenuTarget, choice: &LinkChoice, cx: &mut App) {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
         }
         (LinkChoice::OpenInProfile(index), LinkTarget::Web(url)) => {
-            if let Some(profile) = target.profiles.get(*index) {
-                open_gate::open_in_chrome_profile(url, &profile.directory, cx);
+            if let ChromeOffer::Profiles(profiles) = &target.chrome {
+                if let Some(profile) = profiles.get(*index) {
+                    open_gate::open_in_chrome_profile(url, &profile.directory, cx);
+                }
+            }
+        }
+        (LinkChoice::OpenInWindow(index), LinkTarget::Web(url)) => {
+            if let ChromeOffer::Windows(windows) = &target.chrome {
+                if let Some(chrome_window) = windows.get(*index) {
+                    open_gate::open_in_chrome_window(url, &chrome_window.id, cx);
+                }
             }
         }
         (LinkChoice::OpenWeb(action), LinkTarget::Web(url)) => {
@@ -1901,7 +1971,8 @@ pub(crate) fn link_point(
 
 /// `peek` with `menu`, `click` or `default`: the right-click (`peek_command`),
 /// then, once the kit has built the menu, it read back; `click` presses one
-/// of its items and `default` one of Default's, through real events, a
+/// of its items and `default` one of Default's (`under` names another
+/// submenu to read or press in), through real events, a
 /// command's turn each, as each waits on the one before to be drawn.
 #[cfg(feature = "automation")]
 pub(crate) async fn menu_command(
@@ -1947,12 +2018,17 @@ pub(crate) async fn menu_command(
     if items.is_empty() {
         return Err(format!("no menu came up on {words}"));
     }
-    if let Some(title) = cmd["default"].as_str() {
-        let Some((_, default)) = items.iter().find(|(t, _)| t == rules::DEFAULT_TITLE) else {
-            return Err("no Default in that menu".into());
+    // `default` picks one of Default's choices; `under` opens another
+    // submenu ("Open in Chrome") to list its items or, with `click`, press one.
+    let under = cmd["under"]
+        .as_str()
+        .or(cmd["default"].as_str().map(|_| rules::DEFAULT_TITLE));
+    if let Some(parent) = under {
+        let Some((_, opener)) = items.iter().find(|(t, _)| t == parent) else {
+            return Err(format!("no {parent} in that menu: {items:?}"));
         };
-        // Its choices open beside it once the pointer's on it.
-        let at = default.center();
+        // Its items open beside it once the pointer's on it.
+        let at = opener.center();
         cx.update_window(window, |_, window, cx| {
             crate::thread::scripted_input(|| window.pointer_move(at, None, cx))
         })
@@ -1961,8 +2037,20 @@ pub(crate) async fn menu_command(
             .timer(Duration::from_millis(400))
             .await;
         let choices = read(1, cx)?;
+        let Some(title) = cmd["default"].as_str().or(cmd["click"].as_str()) else {
+            let titles: Vec<&str> = choices.iter().map(|(t, _)| t.as_str()).collect();
+            // Left up for a picture with `keep: true`, as the menu is.
+            if cmd["keep"].as_bool() != Some(true) {
+                cx.update_window(window, |_, window, cx| window.press("escape", cx))
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(json!(format!(
+                "ok {}",
+                serde_json::to_string(&titles).unwrap_or_default()
+            )));
+        };
         let Some((_, choice)) = choices.iter().find(|(t, _)| t == title) else {
-            return Err(format!("no Default item {title} in {choices:?}"));
+            return Err(format!("no {parent} item {title} in {choices:?}"));
         };
         press(choice.center(), cx)?;
         return Ok(json!("ok"));

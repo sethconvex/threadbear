@@ -29,9 +29,12 @@ import { WORKER_ENV, detachable, landInBackground, landWorker } from './land-det
 import { activityCommand } from './activity.ts';
 import { runnerKeysCommand } from './runner-keys.ts';
 import { pickRunner } from './moves.ts';
+import { formatArchiveLimits, parseSize, type ArchiveLimits } from './archive-limits.ts';
 import { staleRelease, readRelease } from './release.ts';
 import { recordLandedMain } from './main-vouch.ts';
 import { untrustedGit } from './safe-git.ts';
+import { COUNCIL_LABEL, COUNCIL_NO_LAND } from './council.ts';
+import { folderCopiesRoot } from './folder-copy.ts';
 
 // As the runner does (main.ts): on Windows a program named without a path
 // is never taken from the folder tb runs in, as `tb land` runs git and gh in
@@ -131,6 +134,7 @@ const HELP = `tb: talk to the Threadbear runner
   tb answer <threadId> <approvalId> "answer"
   tb snooze <threadId> <ISO time or 30m, 2h, 1d, or restart>
   tb archive <threadId>      tb unarchive <threadId> [--wrong-hide]
+  tb archive limits [<size>|default]  the archive's text limit in Convex (the main Mac's to set, e.g. 10G)
   tb move <threadId> <folder>
   tb move <threadId> --to <runner> [--cwd DIR] [--account ID] [--preview]
                                   moves the thread whole to another of your machines
@@ -196,6 +200,9 @@ const HELP = `tb: talk to the Threadbear runner
   tb runner logins [<runnerId> <provider:email>... | none]
                                   on the main Mac: which logins a runner key's Mac gets this Mac's
                                   usage readings of (only your word counts, not what that Mac says)
+  tb runner memory [<runnerId> on|off]
+                                  on the main Mac: which other runners get this Mac's rules and
+                                  memory notes (off: it gets none and removes its copy)
   tb runner check [--ssh <host>]  whether a Mac with a runner key also has a deploy key or
                                   Convex login (either can do anything to the deployment)
   tb runner rotate-owner [--finish] [--lock-out <runnerId,...>]
@@ -335,6 +342,11 @@ async function main(argv: string[]): Promise<number> {
   // In a process of its own, which a time limit stopping this tb can't
   // reach once its check has started (land-detach.ts).
   if (cmd === 'land') {
+    // Never from a council seat's copy of a folder (runner/council.ts).
+    if (isInside(realpath(process.cwd()), realpath(folderCopiesRoot(cfg.home)))) {
+      console.error(COUNCIL_NO_LAND);
+      return 1;
+    }
     const dryRun = Boolean(values['dry-run']);
     const allowFormat = typeof values['allow-format'] === 'string' ? values['allow-format'] : undefined;
     const full = Boolean(values.full);
@@ -429,6 +441,8 @@ async function resolveLandTarget(
   let notThreads = '';
   if (threadId) {
     const t = threadSummary ?? (await threadFromRunner(cfg, threadId));
+    // A council's seat or chair, wherever it has wandered to.
+    if (t?.startedBy?.kind === 'thread' && t.startedBy.label === COUNCIL_LABEL) return { error: COUNCIL_NO_LAND };
     if (t?.worktree) {
       const top = await checkoutTop(here);
       // Git finding no checkout where a folder above has a .git (unreadable,
@@ -458,12 +472,13 @@ async function resolveLandTarget(
   return { target, from, ownWorktree };
 }
 
-// Below Full access (or inside a macOS Seatbelt sandbox), `tb land` cannot
-// safely or reliably run landing checks inside the agent's shell sandbox.
-// For a limited thread's own worktree, ask the runner to land it, through a
-// commit-pinned approval card (`threads.land`). Only rev-parse may run here:
-// safe-git.ts can't make its copies in a sandbox. Returns an exit code when
-// handled, or undefined to continue with an ordinary unsandboxed landing.
+// Below Full access, `tb land` doesn't run landing checks in the agent's
+// shell, and inside a macOS Seatbelt sandbox (Codex's, or one the user
+// turned on in Claude's settings) it can't. For a limited thread's own
+// worktree, ask the runner to land it, through a commit-pinned approval card
+// (`threads.land`). Only rev-parse may run here: safe-git.ts can't make its
+// copies in a sandbox. Returns an exit code when handled, or undefined to
+// continue with an ordinary landing.
 async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, allowFormat?: string, full = false): Promise<number | undefined> {
   const threadId = process.env.THREADBEAR_THREAD_ID;
   const hasThreadKey = Boolean(process.env.THREADBEAR_THREAD_KEY);
@@ -499,11 +514,11 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
     }
     if (!whoami.limited) {
       if (!sandboxed) return undefined;
-      console.error("tb land cannot run landing checks inside this turn's macOS sandbox (Claude's sandbox opens on the next turn after switching to Full access). Send a new message so the next turn runs unsandboxed, or click Land in Threadbear.");
+      console.error("tb land cannot run landing checks inside this macOS sandbox: Claude Code's own, if it's on in your Claude settings, or a Codex turn's, which it keeps until the next turn after a switch to Full access. Click Land in Threadbear, turn Claude Code's sandbox off, or on Codex send a new message.");
       return 1;
     }
     if (dryRun) {
-      console.error("tb land --dry-run cannot run landing checks from a thread below Full access. Run tb land (which asks on a card to land outside the sandbox), click Land, or switch to Full access.");
+      console.error("tb land --dry-run cannot run landing checks from a thread below Full access. Run tb land (which asks on a card to land it), click Land, or switch to Full access.");
       return 1;
     }
     const callerId = whoami.threadId ?? threadId;
@@ -529,7 +544,7 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
       return 1;
     }
 
-    console.log(`Asking Threadbear to land ${resolved.target.branch} (${commit.slice(0, 9)}) outside the sandbox. If it's ready, an approval card waits for a yes...`);
+    console.log(`Asking Threadbear to land ${resolved.target.branch} (${commit.slice(0, 9)}). If it's ready, an approval card waits for a yes...`);
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     const onStop = (s: NodeJS.Signals) => {
       client?.close();
@@ -857,6 +872,15 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
     }
     case 'archive':
     case 'unarchive': {
+      // tb archive limits [size|default]: the archive's text limit in Convex (the owner's; API 152).
+      if (cmd === 'archive' && args[0] === 'limits') {
+        const v = args[1];
+        const text = v === undefined ? undefined : /^default$/i.test(v) ? null : parseSize(v);
+        if (text === undefined && v !== undefined) throw new Error('usage: tb archive limits [<size>|default], a size such as 450M or 10G');
+        const r = await client.call<{ limits: ArchiveLimits }>('archive.limits', text === undefined ? {} : { text });
+        console.log(formatArchiveLimits(r.limits));
+        return 0;
+      }
       const id = await resolveId(client, args[0]);
       if (cmd === 'archive') notSelf(id, STOPS_SELF);
       // Run from a thread (its agent), it's the agent archiving or bringing

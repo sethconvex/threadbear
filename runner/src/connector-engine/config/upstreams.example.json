@@ -50,5 +50,15 @@
     "service": "calendar",
     "account": "google",
     "enabled": false
+  },
+  {
+    "id": "slack",
+    "title": "Slack",
+    "prefix": "slack",
+    "type": "http",
+    "url": "https://mcp.slack.com/mcp",
+    "auth": { "type": "oauth", "client": "static" },
+    "scopes": ["chat:write", "channels:read", "channels:history", "users:read", "search:read.public"],
+    "enabled": false
   }
 ]

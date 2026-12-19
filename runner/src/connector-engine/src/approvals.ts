@@ -165,6 +165,10 @@ export class Approvals {
     return expired;
   }
 
+  isWaiting(id: string): boolean {
+    return this.waiters.has(id);
+  }
+
   /** How many calls from this agent are waiting for approval. */
   pendingFor(agent: string): number {
     return this.pending().filter((record) => record.agent === agent).length;

@@ -1236,15 +1236,13 @@ impl Draft<'_> {
         let weekly = if account.signed_out || account.plan_ended {
             Some(0.)
         } else if let Some(u) = usage.as_ref() {
-            let week = u
-                .windows
-                .iter()
-                .find(|w| w.kind == "weekly")
-                .or_else(|| tightest(u));
             if u.blocked {
                 Some(0.)
             } else {
-                week.map(|w| (w.remaining_percent / 100.).clamp(0., 1.))
+                u.windows
+                    .iter()
+                    .find(|window| window.kind == "weekly")
+                    .map(|window| (window.remaining_percent / 100.).clamp(0., 1.))
             }
         } else {
             None
@@ -1681,6 +1679,25 @@ mod tests {
         assert!(d
             .note(Some("mac-mini"), true)
             .starts_with("Starts in misc on mac-mini, with "));
+    }
+
+    #[test]
+    fn room_cards_keep_five_hour_usage_out_of_the_weekly_bar() {
+        let mut logins = with_pools();
+        logins.accounts[0].usage = Some(json!({
+            "blocked": false,
+            "windows": [{ "kind": "five_hour", "title": "5-hour", "remainingPercent": 25 }]
+        }));
+        let now = FixedOffset::east_opt(0)
+            .unwrap()
+            .timestamp_millis_opt(0)
+            .unwrap();
+        let cards =
+            draft(&logins, &NewThreadPicks::default(), &Remembered::default()).room_cards(&now);
+        let card = cards.iter().find(|c| c.id == "claude-main").unwrap();
+        assert_eq!(card.five_hour, Some(0.25));
+        assert_eq!(card.fraction, Some(0.25));
+        assert_eq!(card.weekly, None);
     }
 
     #[test]

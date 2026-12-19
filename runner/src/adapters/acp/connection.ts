@@ -458,6 +458,14 @@ export class AcpProcess {
     if (this.onLine(line)) this.scheduleDrain();
   }
 
+  // A Grok prompt result and a background wake can share a stdout chunk.
+  // Give the deferred lines already received a turn before sending again.
+  async drainReceivedLines(): Promise<void> {
+    while (this.drainTimer && this.queuedLines.length && !this.exited) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
   private scheduleDrain(): void {
     if (this.drainTimer) return;
     this.drainTimer = setImmediate(() => {

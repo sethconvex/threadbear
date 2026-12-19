@@ -246,6 +246,11 @@ export class Models {
     return isPrivate(cwd, this.opts.settings().privateFolders);
   }
 
+  /** The folders marked private, as full paths. */
+  privateFolders(): string[] {
+    return this.opts.settings().privateFolders.map((f) => path.resolve(expandHome(f)));
+  }
+
   generate(p: GenerateParams): Promise<ModelResult<string>> {
     return this.run(p.strong ? 'decide' : 'generate', p, { system: p.system, user: p.prompt, maxTokens: p.maxTokens ?? 500, read: (t) => t.trim() || undefined, waiting: p.waiting, timeoutMs: p.timeoutMs });
   }

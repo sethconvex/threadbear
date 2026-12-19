@@ -52,7 +52,9 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # "can't select all the way to the start of the line"). And a test
 # snapshot's `visible_bounds`, what's drawn of an element inside its clips,
 # so scripted clicks land on it rather than its whole middle, which for one
-# scrolled half out of a pane is over its neighbour (13 Nov).
+# scrolled half out of a pane is over its neighbour (13 Nov). And a table
+# column holding a picture is sized for it, not for its header's text alone
+# (`TABLE_PICTURE_PX`; the PR panel's screenshot tables, 18 Dec 2026).
 # And links in a SelectableText (`links`), drawn in a colour and followed on a
 # click that isn't a drag, for the web addresses in Mike's bubble (16 Nov),
 # plus styled highlight runs (`highlights`) for syntax-highlighted diff lines
@@ -91,6 +93,7 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # 18 Nov: "why doesn't the up arrow bring you to the start of text box ...
 # but it does in other apps?").
 [patch.crates-io]
+# Diff exposes its displayed lines and paints the current Find match (docs/gpui-port.md).
 gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }
 # gpui-pre 0.3.11 as published, with file drags switching out of keyboard

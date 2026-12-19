@@ -542,15 +542,86 @@ taken as it is. Nothing new reaches the app: the ask is an ordinary one.
 ### Shared MCP connections
 
 Desktop-only `connectors.shared` returns `state` (available, starting, running,
-remote, unavailable, error), optional `origin` or `error`, `offered`, `services`
-(id, title, enabled, state, message?, tools?) and `matches` (id, service,
+remote, unavailable, error), optional `origin`, `managed` or `error`, `offered`, `services`
+(id, title, enabled, state, message?, tools?, setup?) and `matches` (id, service,
 provider, action, evidence, applied). Older runners return method-not-found.
 `connectors.status` still covers a separate gateway. `connectors.configure`
 returns fresh status for `action` dismiss, enable/disable/open with a service
-`id`, or apply/undo with a match `id`. Open starts sign-in on the host.
-Changes affect new sessions. Local held calls use thread approval cards.
-Read-only coordinators get no shared service. On hosts with provider limits,
+`id`, apply/undo with a match `id`, or reload. Owner-only reload applies the
+on-disk settings without restarting the runner. It takes no path or credentials,
+waits up to 30 s for local calls to finish, and refuses if any are still
+running then or remote connector sessions are active. Long polls (Gmail's
+`wait_for_mail` with a `historyId`) don't hold it up: it ends them early, each
+answering as if its wait ran out. Open starts sign-in on the host.
+Changes affect new sessions.
+
+`setup: "agent"` marks a built-in service that only works through an app the
+user makes for themselves (Slack) and has no keys for it yet. Enable refuses
+it. `connectors.configure` `action: "setup"` with its `id` starts a thread
+that walks the user through making the app, and returns status plus
+`threadId` and `thread` (a thread summary) for the app to open. The thread
+saves the app's keys with `connectors.saveClient` (`id`, `clientIdFile` or
+`clientId`, `secretFile`): the files are `ask_secret` answers that thread
+asked for, the only files it reads (by name in the answers folder), and are
+deleted once saved. A client ID must look like the service's own (Slack's
+digits, a dot, digits), so a secret can't pass as one. It writes
+`secrets/clients/<id>.json`, adds the service and returns `id`, `state` and
+`opened`. Auto and Full threads may call it, only the thread `setup` last
+started for that service (kept in `choices.json` as `setups`, until its
+save succeeds), and only while nobody has signed in to that service; their user then clicks Connect, as a thread
+never opens the sign-in (that hands the browser a connector admin session).
+The app, or `tb` outside a thread, may also pass `clientSecret`, opens the
+sign-in, and may replace a signed-in service's app, which signs it out.
+Only a catalog entry for the service's own server (Slack's
+`https://mcp.slack.com/mcp`) takes keys. `connectors.serviceStatus` (`id`) returns that
+service's `id`, `state` and `message?`, for any thread. A client that doesn't
+know `setup` shows the row with Add, which then says to set it up first. Local held calls use thread approval cards.
+On hosts with provider limits,
 each session gets only services allowed for its provider and its runner.
 Clients with `sendProvider` set include the provider ID in the signed `tb1`
 claim. Omit it for older hosts. Missing or unlisted providers get no services
 on a restricted host. See [setup](../shared-connectors.md).
+
+A managed host keeps Add and Remove in its existing profile. Show each
+service once when its ID and host origin match the gateway monitor.
+A remote `connectors.shared` response lists enabled services for the enrolled
+runner. An older host may return only its origin. Remote `open` opens that
+service's sign-in page on the configured host. Add and Remove stay on the host.
+
+The private HTTPS host accepts signed POSTs at `/runner/connectors` for
+`status`, `pending` and `decide`. These use a separate signature over the
+whole request including its origin and expiry. MCP grants cannot sign them.
+Only runners explicitly allowed to handle approvals can request pending
+calls and return a one-time decision. The host checks enrollment, service
+access, provider and thread on each request. The runner uses its existing
+approval card in the originating thread. A decision never starts a new call.
+
+**The host's own tools.** Beside each service's tools (`<prefix>__<tool>`) a
+session's MCP grant lists the host's: `connectors__status`,
+`connectors__await_approval` and, for a session with at least one service,
+`connectors__search` and `connectors__open` (`connectors_search` and so on
+for a client on the `_` naming). They come with the grant, so a thread on
+another runner has them with nothing more to send
+(`connector-engine/src/gateway.ts`, `search.ts`).
+
+- `connectors__search` takes `query`, and optionally `keywords` (strings),
+  `since` and `until` (`YYYY-MM-DD`, the host's time zone), `sources`
+  (service prefixes) and `limit` (per service, 4 unless given, 10 at most).
+  Unknown arguments are ignored. It answers in plain text: a `Keywords:`
+  line, a `## <service>` heading per service with one `- title · who · when
+  [<ref>]` line and an indented snippet per result, then `Nothing found in:`
+  and `Couldn't search:` lines, then one line naming the open tool and the
+  time zone, and one saying to search again with other words if the thing
+  isn't there.
+- `connectors__open` takes a `ref` and optionally `find`, `offset` and
+  `maxChars` (6000 unless given, 20000 at most). It answers with a header
+  line (title, length, the range shown and the offset to go on from), an
+  empty line, then the text.
+- A ref is `<prefix>:<id>`: a mail thread id, a calendar event id, a Notion
+  page id, Slack's `<channel>/<ts>`, a chat's `<chatId>@<sentAt>` (split on
+  the last `@`, as a chat id can hold one), or the id a `context_search`
+  service gave.
+- Each call either tool makes gets the policy decision and the call log row
+  a direct call would. One that isn't allowed outright is skipped, never
+  held for approval, and a service the session can't use is never called.
+  The whole search or open counts as one call against the per-agent limit.

@@ -45,7 +45,7 @@ pub struct Saved {
     /// and Archived start folded, as `storedCollapsedSections` makes them).
     pub collapsed_sections: Option<Vec<String>>,
     /// `sectionOrder`: the Threads sidebar's section keys in Mike's chosen
-    /// order. None is the default (Starred above Coordinators, then Inbox,
+    /// order. None is the default (Starred, then Inbox,
     /// Running, Hibernating and Archived).
     pub section_order: Option<Vec<String>>,
     /// `collapsedScheduleSections`: the Scheduled list's headings folded
@@ -55,7 +55,25 @@ pub struct Saved {
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
     pub task_project_sort: Option<crate::task_workspace::ProjectSort>,
+    /// The Tasks sidebar's sections (Projects, Tags) in Mike's chosen order.
+    /// None is the default (`TASK_SECTION_ORDER`).
+    pub task_section_order: Option<Vec<String>>,
     pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
+    /// The Tasks page's sort. None is newest added first.
+    pub task_sort: Option<threadbear_core::task_view::TaskSort>,
+    /// The Tasks page's grouping. None groups nothing.
+    pub task_group: Option<threadbear_core::task_view::TaskGroup>,
+    /// The Tasks page's layout: the list, status columns or a month. None
+    /// is the list.
+    pub task_layout: Option<threadbear_core::task_calendar::TaskLayout>,
+    /// The Tasks page's filter switches: done and dropped tasks shown,
+    /// subtasks as rows of their own, and tasks agents added hidden.
+    pub task_show_closed: Option<bool>,
+    pub task_subtask_rows: Option<bool>,
+    pub task_hide_agent_added: Option<bool>,
+    /// `taskBadge`: what the Tasks button's badge counts, rule to tone
+    /// (`task_badge::Rules`). None is overdue, due today and urgent.
+    pub task_badge: Option<threadbear_core::task_badge::Rules>,
     /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
     pub inbox_group: Option<String>,
     /// `expandedInboxGroups`: the Inbox's groups opened up, by group
@@ -333,6 +351,19 @@ impl Settings {
                 .then(|| order.iter().map(|k| (*k).to_string()).collect());
     }
 
+    pub fn task_section_order(&self) -> Vec<&'static str> {
+        threadbear_core::section_drag::normalize_order(
+            self.saved.task_section_order.as_deref(),
+            &threadbear_core::section_drag::TASK_SECTION_ORDER,
+        )
+    }
+
+    pub fn set_task_section_order(&mut self, order: &[&'static str]) {
+        self.saved.task_section_order = (order
+            != threadbear_core::section_drag::TASK_SECTION_ORDER)
+            .then(|| order.iter().map(|k| (*k).to_string()).collect());
+    }
+
     pub fn ding_on(&self) -> bool {
         self.saved.completion_sound.unwrap_or(false)
     }
@@ -380,6 +411,7 @@ mod tests {
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
         s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
+        s.set_task_section_order(&["tags", "projects"]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -399,6 +431,7 @@ mod tests {
             read.section_order(),
             vec!["starred", "running", "inbox", "hibernating", "archived",]
         );
+        assert_eq!(read.task_section_order(), vec!["tags", "projects"]);
         assert_eq!(
             read.saved.collapsed_sections,
             Some(vec!["inbox".to_string()])

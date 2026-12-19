@@ -1,7 +1,7 @@
 // node --test web/src/format.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scheduleCard, sender } from './format.ts';
+import { linkWords, scheduleCard, sender } from './format.ts';
 
 // The Mac and the phones draw a schedule's message as a card with a clock
 // (desktop/gpui/src/rows.rs schedule_message_row, ScheduledHeader.swift):
@@ -28,4 +28,13 @@ test('sender extracts agent thread title and id for Desktop-style left-aligned c
     body: 'Carry on.',
     kind: 'move',
   });
+});
+
+test("a follow-up's links read as their words, not raw Markdown", () => {
+  assert.equal(
+    linkWords('Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go'),
+    'Check README images #59 with Fix [it], then go',
+  );
+  assert.equal(linkWords('no links [here] (or) here'), 'no links [here] (or) here');
+  assert.equal(linkWords('[a b](x y) stays'), '[a b](x y) stays');
 });

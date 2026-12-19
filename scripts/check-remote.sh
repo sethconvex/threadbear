@@ -338,7 +338,10 @@ if [ "${1:-}" = "--on-host" ]; then
   # Under a limit of its own as well: this Mac giving up on it (a dropped
   # connection, its MAX_SECS) doesn't stop it here, and it holds this host's
   # lock while it runs (Codex's review). Its Swift steps have shorter ones.
+  # The iPhone app's derived data goes in build/ too (check.sh, "iphone app
+  # build").
   THREADBEAR_CHECK_PASSES="$base/passes" THREADBEAR_CHECK_CHANGED_FILE="$src/.check-changed" THREADBEAR_NODE="$NODE" \
+    THREADBEAR_CHECK_BUILD_DIR="$base/build" \
     "$NODE" "$src/scripts/limit-step.mjs" --silence 3600 --total "${THREADBEAR_CHECK_HOST_MAX_SECS:-7200}" -- ./check.sh --local "$@"
   code=$?
   # limit-step's 124 is what this Mac takes for a host that dropped out, which

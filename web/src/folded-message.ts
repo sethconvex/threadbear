@@ -38,9 +38,19 @@ function gist(body: string): string {
   const at = body.lastIndexOf(found);
   if (at >= 0) {
     const line = firstLine(markdownWords(body.slice(at + found.length)));
-    return line ? clip(line) : firstSentence(body.slice(0, at));
+    const words = line && foundWords(line);
+    return words ? clip(words) : firstSentence(body.slice(0, at));
   }
   return firstSentence(body);
+}
+
+// A check's line as words: what comes before its first tab (the fields
+// after it, an id or a hash, stay in the opened message), with runs of
+// spaces closed up. "PR #65178 changed: OPEN\t2\t2\t893d05f9" reads
+// "PR #65178 changed: OPEN".
+function foundWords(line: string): string {
+  const tab = line.indexOf('\t');
+  return (tab < 0 ? line : line.slice(0, tab)).replace(/ {2,}/g, ' ').trim();
 }
 
 // Its first line of words, up to the first full stop, question or

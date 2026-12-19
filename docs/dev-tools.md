@@ -318,7 +318,13 @@ rest, and `tb <command> --help` explains one.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
   (about a minute), and the GPUI port's core and client tests and a `cargo
   check` of the GPUI app when `desktop/` changed; the full run adds a
-  `cargo check` of the whole workspace. It lints the code files a landing changed (everything
+  `cargo check` of the whole workspace. Either way, when `ios/` changed it
+  runs the iPhone kit's `swift test`, and when something the iPhone app
+  compiles changed (its targets' folders, the project, the local packages)
+  it builds the app for the simulator with `xcodebuild` ("iphone app
+  build": arm64 only, unsigned, no simulator booted, its derived data kept
+  in `~/.cache/threadbear-check/build/iphone-app` on a check host),
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK. It lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason

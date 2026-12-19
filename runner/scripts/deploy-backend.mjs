@@ -49,7 +49,7 @@ function treeOf(repo, commit, paths) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)));
   } catch {
     return {};
   }

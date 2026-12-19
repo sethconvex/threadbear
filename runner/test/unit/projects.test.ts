@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { Projects, drainProjectMethods, projectMethods, applyNoteEdits, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
@@ -764,6 +765,54 @@ test('the librarian waits without a pool, skips private folders, can be paused, 
 });
 
 // ---------------------------------------------------------- agent tools
+
+// Project coordinators were removed on 16 Dec 2026. A session resumed from
+// before keeps the tool definitions it loaded and still sends `coordinator`.
+test('agent tools: a coordinator argument from an older session is taken, ignored and said so', async () => {
+  const { h, repo, projects, create } = setup();
+  const { thread } = create();
+  const text = (said: unknown) => {
+    const r = said as { content: { text: string }[]; isError?: boolean };
+    return { text: r.content.map((c) => c.text).join(''), error: Boolean(r.isError) };
+  };
+  const gone = /Project coordinators were removed from Threadbear, so the coordinator argument was ignored and nothing was started\./;
+  const claude = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects);
+  const call = async (name: string, args: Record<string, unknown>) => text(await claude.find((x) => x.name === name)!.handler(args as never, {} as never));
+  for (const name of ['create_project', 'update_project']) {
+    const t = claude.find((x) => x.name === name)!;
+    assert.doesNotMatch(`${t.description} ${JSON.stringify(z.toJSONSchema(t.inputSchema as never))}`, /coordinator/i, `${name} no longer offers it`);
+  }
+  const made = await call('create_project', { title: 'App', folders: [repo('dev/app')], coordinator: { charter: 'Keep it moving' } });
+  assert.equal(made.error, false, made.text);
+  assert.match(made.text, /^Made the project "App"/);
+  assert.match(made.text, gone);
+  const p = projects.list()[0];
+  const both = await call('update_project', { project: p.id, state: 'Half done', coordinator: { start: true } });
+  assert.match(both.text, /^Updated "App"/);
+  assert.match(both.text, gone);
+  assert.equal(projects.get(p.id).project.state, 'Half done');
+  const only = await call('update_project', { project: p.id, coordinator: { pause: true } });
+  assert.equal(only.error, false);
+  assert.match(only.text, gone);
+  assert.match(only.text, /Nothing changed\.$/);
+  // Without it, nothing is said, and a bad argument is still refused.
+  assert.doesNotMatch((await call('update_project', { project: p.id, state: 'Done' })).text, /coordinator/i);
+  assert.equal((await call('update_project', { project: p.id, state: 7, coordinator: {} })).error, true);
+
+  // Codex and ACP check the call against the schema themselves, which drops
+  // the argument, so the handler is picked from the call as it came.
+  const codex = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects, undefined, { provider: 'codex' }) as unknown as { name: string; inputSchema: z.ZodRawShape; handler: (a: unknown, e: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }>; formFor?: (a: unknown) => { inputSchema: z.ZodRawShape; handler: (a: unknown, e: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> } }[];
+  const update = codex.find((x) => x.name === 'update_project')!;
+  const raw = { project: p.id, state: 'Shipped', coordinator: { start: true } };
+  const form = update.formFor!(raw);
+  const parsed = z.object(form.inputSchema).parse(raw);
+  assert.equal('coordinator' in parsed, false);
+  const told = text(await form.handler(parsed, {}));
+  assert.match(told.text, /^Updated "App"/);
+  assert.match(told.text, gone);
+  assert.equal(projects.get(p.id).project.state, 'Shipped');
+  assert.equal(update.formFor!({ project: p.id, state: 'x' }), update, 'an ordinary call is the tool as it is');
+});
 
 test('agent tools: make, read, update, join and leave projects', async () => {
   const { h, repo, projects, create } = setup();
@@ -2430,6 +2479,30 @@ test('retired Notion boards: a saved notion is dropped on load, and projects.upd
   assert.equal('notion' in projects.record('p_board')!, false);
 });
 
+// With the Tasks page on, tasks aren't questions and the top level of the
+// list is the user's (docs/protocol/task-workspace.md, "Who adds what").
+test('with Tasks on, the librarian adds no questions but still ticks off an open one', async () => {
+  let answer: unknown = {};
+  let store!: ProjectTaskStore;
+  const s = setup({
+    models: () => reply(answer),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const { h, repo, create, finish, projects } = s;
+  const app = repo('dev/app');
+  const p = projects.create({ title: 'App', folders: [app], by: 'mike' });
+  const { thread } = create('Where should the app go next?');
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' } };
+  h.clock.advance(FIRST_MESSAGE_MS);
+  await tick(8);
+  const open = store.create({ projectId: p.id, title: 'Ship on Android?', type: 'question', by: 'librarian' });
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' }, questions: { [p.id]: [{ title: 'Charge for the app?' }] }, solved: { [open.id]: 'Yes, after iPhone' } };
+  await finish(thread.id, [path.join(app, 'plan.md')]);
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.deepEqual(store.list({ projectId: p.id, all: true }).map((q) => [q.title, q.state]), [['Ship on Android?', 'done']]);
+});
+
 test('with project tasks on, the librarian adds open questions and ticks them off with the user\'s answer', async () => {
   let answer: unknown = {};
   let store!: ProjectTaskStore;
@@ -2844,19 +2917,136 @@ test('Tasks keeps ideas saved for later out of stale cleanup and attributes othe
   const p = s.projects.create({ title: 'Trip', by: 'mike' });
   const saved = store.create({ projectId: p.id, list: 'Backlog', title: 'Try kayaking', by: 'you' });
   const next = store.create({ projectId: p.id, list: 'Up next', title: 'Pack shoes', by: 'you' });
-  const old = store.create({ projectId: p.id, state: 'doing', title: 'Book a room', by: 'agent' });
-  close = Object.fromEntries([saved, next, old].map((t) => [t.id, { state: 'done', why: 'Room is booked' }]));
+  const top = store.create({ projectId: p.id, state: 'doing', title: 'Plan the route', by: 'agent' });
+  // What's left for stale cleanup: subtasks the librarian or old agents added.
+  const holder = store.create({ projectId: p.id, state: 'done', title: 'Trip admin', by: 'you' });
+  const old = store.create({ projectId: p.id, parentId: holder.id, state: 'doing', title: 'Book a room', by: 'librarian' });
+  // His own task is his to close, however long it sits and whatever list.
+  const own = store.create({ projectId: p.id, state: 'doing', title: 'Renew passport', by: 'you' });
+  close = Object.fromEntries([saved, next, old, own, top].map((t) => [t.id, { state: 'done', why: 'Room is booked' }]));
   s.h.clock.advance(STALE_MS + TASKS_FIRST_MS);
   await tick(8);
   await s.librarian.keepTasks();
   assert.match(prompts.join(' '), /Book a room/);
-  assert.doesNotMatch(prompts.join(' '), /Try kayaking|Pack shoes/);
+  assert.doesNotMatch(prompts.join(' '), /Try kayaking|Pack shoes|Renew passport|Plan the route/);
+  assert.equal(store.get(top.id)?.state, 'doing');
+  assert.equal(store.get(own.id)?.state, 'doing');
   assert.equal(store.get(saved.id)?.state, 'todo');
   assert.equal(store.get(next.id)?.state, 'todo');
   assert.equal(store.get(old.id)?.state, 'done');
   const page = await store.activity({ taskId: old.id });
   assert.equal(page.items.at(-1)?.by, 'librarian');
   assert.equal(page.items.at(-1)?.body, 'Room is booked');
+});
+
+// #137 (17 Dec 2026): with Tasks on, an agent's subtask closes once its
+// threads have finished and one says that work is done, the proof left as
+// its comment. Mike's own tasks, top-level ones, and subtasks with no
+// thread or a thread still going are never shown for it.
+test('with Tasks on, the librarian closes an agent subtask only on proof from its finished threads', async () => {
+  let store!: ProjectTaskStore;
+  const shown: string[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: () => reply({}),
+    check: (p) => {
+      if (!p.prompt.includes('Subtasks agents added')) return reply({ belongs: true, shows: true });
+      shown.push(p.prompt);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({
+      home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true,
+      publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)),
+    })),
+  });
+  const { h } = s;
+  const p = s.projects.create({ title: 'App', by: 'mike' });
+  const report = async (text: string, done = true) => {
+    const { thread } = s.create('Build it');
+    const session = h.adapter.sessions.at(-1)!;
+    session.init();
+    session.text('r1', text);
+    session.result('completed');
+    await tick(5);
+    const r = rec(h, thread.id);
+    if (done) r.needs = { seq: r.lastTurnCompletedSeq, needs: 'nothing' };
+    return thread.id;
+  };
+  const shipped = await report('Landed the export button in 5f44cb7ee, tests pass.');
+  const half = await report('Started the import; the parser is still to do.');
+  const asking = await report('Built it. Which colour?', false);
+  const running = s.create('Still going').thread.id;
+  const parent = store.create({ projectId: p.id, title: 'Data tools', by: 'you', state: 'doing' });
+  const done = store.create({ projectId: p.id, parentId: parent.id, title: 'Export button', details: 'Part of data tools', threadId: shipped, by: 'agent' });
+  const partial = store.create({ projectId: p.id, parentId: parent.id, title: 'Import', details: 'Part of data tools', threadId: half, by: 'agent' });
+  const mine = store.create({ projectId: p.id, parentId: parent.id, title: 'Mine', threadId: shipped, by: 'you' });
+  const top = store.create({ projectId: p.id, title: 'Top', threadId: shipped, by: 'agent', state: 'doing' });
+  const unthreaded = store.create({ projectId: p.id, parentId: parent.id, title: 'No thread', details: 'x', by: 'agent' });
+  const going = store.create({ projectId: p.id, parentId: parent.id, title: 'Going', details: 'x', threadId: running, by: 'agent' });
+  const waits = store.create({ projectId: p.id, parentId: parent.id, title: 'Waits on Mike', details: 'x', threadId: asking, by: 'agent' });
+  const wrong = store.create({ projectId: p.id, parentId: parent.id, title: 'Named the wrong thread', details: 'x', threadId: half, by: 'agent' });
+  rec(h, shipped).archivedAt = new Date(h.clock.now()).toISOString();
+  const all = [done, partial, mine, top, unthreaded, going, waits, wrong];
+  close = Object.fromEntries(all.map((t) => [t.id, { thread: shipped.slice(0, 8), proof: 'landed in 5f44cb7ee' }]));
+  // Not a week old: proof doesn't wait to go stale.
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 1);
+  assert.match(shown[0], /Export button[\s\S]*archived[\s\S]*Landed the export button/);
+  assert.match(shown[0], /Under: "Data tools" \(doing\)/);
+  for (const t of [mine, top, unthreaded, going, waits]) assert.doesNotMatch(shown[0], new RegExp(`${t.id}:`));
+  assert.equal(store.get(done.id)?.state, 'done');
+  const page = await store.activity({ taskId: done.id });
+  assert.equal(page.items.at(-1)?.by, 'librarian');
+  assert.match(page.items.at(-1)?.body ?? '', /^Finished \(thread [0-9a-f]{8}\): landed in 5f44cb7ee$/);
+  // A verdict naming a thread the subtask isn't linked to doesn't hold.
+  for (const t of [partial, mine, top, unthreaded, going, waits, wrong]) assert.notEqual(store.get(t.id)?.state, 'done', t.title);
+  assert.match(s.librarian.status().recent[0].text, /Closed a finished subtask: #\d+ "Export button"/);
+  // Kept ones aren't shown again until something changes.
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 1);
+  close = { [partial.id]: { thread: half.slice(0, 8), proof: 'import landed' } };
+  rec(h, half).archivedAt = new Date(h.clock.now()).toISOString();
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 2);
+  assert.equal(store.get(partial.id)?.state, 'done');
+  // The project's own standing counts as proof, but only when it has one.
+  close = { [wrong.id]: { thread: 'project', proof: 'on main in d5d0598b8' } };
+  store.update(wrong.id, { details: 'y' });
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 3);
+  assert.equal(store.get(wrong.id)?.state, 'todo');
+  s.projects.update(p.id, { state: 'Named thread work is on main (d5d0598b8)' });
+  store.update(wrong.id, { details: 'z' });
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 4);
+  assert.match(shown[3], /stands at: Named thread work is on main/);
+  assert.equal(store.get(wrong.id)?.state, 'done');
+  assert.match((await store.activity({ taskId: wrong.id })).items.at(-1)?.body ?? '', /^Finished \(project state\): on main/);
+  s.librarian.stop();
+});
+
+test('with Tasks off, agent subtasks go through the stale sweep as before', async () => {
+  let store!: ProjectTaskStore;
+  const prompts: string[] = [];
+  const s = setup({
+    models: (p) => {
+      if (p.prompt.includes('nobody has changed lately')) prompts.push(p.prompt);
+      return reply({ close: {} });
+    },
+    check: (p) => {
+      assert.doesNotMatch(p.prompt, /Subtasks agents added/);
+      return reply({ belongs: true, shows: true });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const p = s.projects.create({ title: 'App', by: 'mike' });
+  const parent = store.create({ projectId: p.id, title: 'Parent', by: 'agent', state: 'done' });
+  store.create({ projectId: p.id, parentId: parent.id, title: 'Old child', by: 'agent' });
+  s.h.clock.advance(STALE_MS + TASKS_FIRST_MS);
+  await tick(8);
+  await s.librarian.keepTasks();
+  assert.match(prompts.join(' '), /Old child/);
+  s.librarian.stop();
 });
 
 test('a confirmed condition in a completed report surfaces one task without opening a thread', async () => {

@@ -1623,12 +1623,10 @@ test('end_turn adding snooze after one was taken is caught as well, and not once
   assert.doesNotMatch(repeat.text, /putting this thread away/);
 });
 
-test("end_turn snoozing: a sub-agent the thread's record has running is named, and a coordinator's helper in its own thread holds nothing up", async () => {
+test("end_turn snoozing: a sub-agent the thread's record has running is named", async () => {
   const h = makeHarness();
   const { thread, s } = start(h);
-  s.text('m1', 'Waiting on the helper.');
-  const st = h.runner.threads.get(thread.id)!;
-  h.runner.updateSubagent(st, { id: 'h1', agentType: 'coordinator-worker', description: 'Helper task', status: 'running', background: true });
+  s.text('m1', 'Nothing running.');
   const { call } = tools(h, thread.id, undefined, () => true);
   const away = { needs: 'nothing', snooze: '1h' };
   toolCall(s, 'e1', END_TURN, away);
@@ -1646,7 +1644,6 @@ test("end_turn snoozing: a sub-agent the thread's record has running is named, a
   const refused = await call('end_turn', away);
   assert.equal(refused.error, true);
   assert.match(refused.text, /\("Audit the dock"\)/);
-  assert.doesNotMatch(refused.text, /Helper task/);
 });
 
 test('an agent that stops after the refusal leaves the thread out, with its work still going', async () => {

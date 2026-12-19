@@ -1,6 +1,8 @@
 package com.mikerosoft.threadbear.kit
 
+import java.io.File
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -57,6 +59,18 @@ class FoldedMessageTest {
         assertNull(ScheduledHeader.parse("[Scheduled: no quotes]"))
         assertEquals("", ScheduledHeader.parse("[Scheduled: \"T\", Every hour]")?.body)
         assertEquals("Go.\n```\nx\n```", ScheduledHeader.parse("[Scheduled: \"T\", Every hour]\n\nGo.\n```\nx\n```")?.body)
+    }
+
+    /** The cases the desktop app runs too (shared/cases/folded-gist.json). */
+    @Test fun gistsFollowTheSharedCases() {
+        val cases = (parseJson(File("../../shared/cases/folded-gist.json").readText()) as JsonObject).arr("cases")!!
+        assertTrue(cases.size >= 5)
+        for (c in cases) {
+            val o = c as JsonObject
+            if (o.obj("differs")?.str("android") != null) continue
+            val input = o.obj("input")!!
+            assertEquals(o.str("expect"), FoldedMessage.gist(user(input.str("text")!!, origin = input.str("origin"))), o.str("name"))
+        }
     }
 
     @Test fun onlyAScheduleGetsTheCard() {

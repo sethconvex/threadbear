@@ -41,6 +41,13 @@ export function folderName(path: string): string {
   return path.replace(/\/+$/, '').split('/').pop() || path;
 }
 
+// A done card's follow-up row as its words: each Markdown link as its
+// words, as the Mac draws them (a PR, thread or task link is a chip there),
+// never the raw [words](address). Escaped brackets in the words come back.
+export function linkWords(text: string): string {
+  return text.replace(/!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)/g, (_, words: string) => words.replace(/\\([[\]])/g, '$1'));
+}
+
 // Markdown as one line of plain text for a link preview, as convex/share.ts
 // plainText makes it: each line or list item ends in a full stop.
 export function sentences(md: string): string {

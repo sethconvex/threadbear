@@ -23,10 +23,12 @@ on, also `remember` (saves a topic to the memory vault: `scope` `repo`,
 `propose_rule` (`scope` `global` or `project`, `project`, `topic`, an
 existing topic's name or a new lowercase one, for a global rule topic once
 a `RULES.md` is approved,
-`rule`, one line: only ever a proposal the user approves, which appends just that line; its answer says when he gets
-an Add or Skip card for it under the reply, which the runner adds, so the
+`rule`, one line, and `replaces`, the old lines it goes in place of, each by its exact text or a part only
+it has, refused if that names no line or several (with no `rule`, those lines are only taken out): only ever a proposal the user approves, which
+appends just that line, or puts it in place of the lines it replaces; its answer says when he gets
+an Add, Replace or Remove card (with Skip) for it under the reply, which the runner adds, so the
 agent doesn't ask about it itself: needs-you.md, "Rule asks"; one already in
-the rules isn't proposed again), neither for coordinators or their helpers
+the rules isn't proposed again)
 (runner/src/experiments/memoryVault.md has who reaches live memory and who
 only `memory-offers/`).
 `list_accounts` shows each account's provider, note and room left, then
@@ -186,8 +188,7 @@ three comes a turn. In such a turn without a message from Mike, `archive: true`
 over a reply to his own message he hasn't read (Quiet inbox's
 `unseenAnswerWhy`) is refused every time (`KEEPS_ANSWER`), and the runner keeps
 the thread in the inbox if one gets through, with the note `Kept in the inbox,
-not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Coordinators, their hidden
-helpers and sub-agents' calls are left alone. `schedule_message` likewise
+not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Sub-agents' calls are left alone. `schedule_message` likewise
 refuses, once a turn, a one-off (`when`) `new_thread` schedule that isn't
 starred or for another runner (`scheduleHereNudge`), as a check on the
 thread's own work belongs in that thread. Since 5 Dec 2026: on 3 and 4 Dec Mike
@@ -237,8 +238,8 @@ the `agentPlugins` experiment until 5 Dec 2026.
   `PYTHONNOUSERSITE=1` and an empty `NODE_PATH` unless `mcp.json` sets them),
   and Threadbear starts a script's interpreter itself by absolute path, so
   nothing is looked up on PATH as a server starts. Each session's start
-  checks the folder, the programs and the snapshot again (a coordinator's
-  too, and before the harness process starts): any change moves
+  checks the folder, the programs and the snapshot again (before the harness
+  process starts): any change moves
   `trustState` to `"changed"`, unlinks the plugin's skills and stops MCP
   injection until trusted again (Daybreak 246, 249). Refused, so the plugin can't be trusted to run servers: a
   folder over 10,000 entries or 100 MB, a link out of it (a Python venv made
@@ -277,7 +278,7 @@ the `agentPlugins` experiment until 5 Dec 2026.
 - **Access:** `plugins.list` is readable by thread callers (`rpc-gate.ts`).
   All mutating `plugins.*` methods are refused to thread callers (even on Full
   access) so only the user in Settings > Plugins can add, trust or toggle
-  plugins. Read-only project coordinators never receive plugin MCP servers.
+  plugins.
 
 Restricted schedule updates include an expected authority snapshot (revision,
 thread, runner, folder, effective mode and check). Scheduler compares it inside its

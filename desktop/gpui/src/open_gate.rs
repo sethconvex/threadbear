@@ -230,6 +230,111 @@ pub(crate) fn open_in_chrome_profile(url: &str, directory: &str, cx: &mut App) {
     system_open(&web, cx);
 }
 
+/// Chrome's windows front to back, as `CHROME_WINDOWS_SCRIPT` lists them,
+/// for a web link's "Open in Chrome" submenu: asked as the menu opens, which
+/// takes about a tenth of a second. `None` when Chrome can't be asked in
+/// time: the first ask waits on macOS asking whether Threadbear may control
+/// Chrome, which is left up (the ask finishes by itself once it's answered)
+/// while the menu goes on with Chrome's profiles; a no is remembered for a
+/// minute, so menus don't keep asking. Never asked by a scripted app, whose
+/// asking would put that question to whoever's at the machine.
+#[cfg(target_os = "macos")]
+pub(crate) fn chrome_window_listing() -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+    const WAIT: Duration = Duration::from_millis(600);
+    if std::env::var_os("THREADBEAR_AUTOMATION").is_some() {
+        return None;
+    }
+    let refused = |at: &Mutex<Option<Instant>>| {
+        at.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|when| when.elapsed() < Duration::from_secs(60))
+    };
+    if refused(&REFUSED) || ASKING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", threadbear_core::reply_links::CHROME_WINDOWS_SCRIPT])
+            .stdin(std::process::Stdio::null())
+            .output();
+        ASKING.store(false, Ordering::SeqCst);
+        let listing = match output {
+            Ok(out) if out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            Ok(out) => {
+                // -1743: not allowed to send Chrome Apple Events.
+                if String::from_utf8_lossy(&out.stderr).contains("-1743") {
+                    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        let _ = send.send(listing);
+    });
+    answer.recv_timeout(WAIT).ok().flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn chrome_window_listing() -> Option<String> {
+    None
+}
+
+/// A web page in a new tab of one of Chrome's windows, brought to the
+/// front, for a pick from "Open in Chrome ›" (`CHROME_OPEN_IN_WINDOW_SCRIPT`).
+/// Only a web address goes, as with a profile; the page and the window's id
+/// are the script's arguments, never part of it. Nothing is started: the
+/// script runs only while Chrome is, and if the window has closed since the
+/// menu opened, the page goes to the default browser.
+pub(crate) fn open_in_chrome_window(url: &str, window_id: &str, cx: &mut App) {
+    let LinkKind::Web(web) = policy::link_kind(url) else {
+        open_web(url, cx);
+        return;
+    };
+    if scripted_opens(&format!("chrome-window {window_id} {web}")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !window_id.chars().all(|c| c.is_ascii_digit()) || running_chrome().is_none() {
+            system_open(&web, cx);
+            return;
+        }
+        let window_id = window_id.to_owned();
+        cx.spawn(async move |cx| {
+            let page = web.clone();
+            let opened = cx
+                .background_executor()
+                .spawn(async move {
+                    std::process::Command::new("/usr/bin/osascript")
+                        .args([
+                            "-e",
+                            threadbear_core::reply_links::CHROME_OPEN_IN_WINDOW_SCRIPT,
+                        ])
+                        .arg(&page)
+                        .arg(&window_id)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .is_ok_and(|out| out.status.success())
+                })
+                .await;
+            if !opened {
+                cx.update(|cx| system_open(&web, cx));
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "macos"))]
+    system_open(&web, cx);
+}
+
 /// The running Chrome's bundle, if there is one.
 #[cfg(target_os = "macos")]
 fn running_chrome() -> Option<String> {

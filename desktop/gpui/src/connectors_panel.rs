@@ -1,17 +1,6 @@
-// Connectors, as Settings › Connectors shows them (settings_window/connectors.rs),
-// from the Swift app's ConnectorsPanel.swift and ConnectorsModel.swift: each
-// of the Connectors gateway's services with its state, and Connect for one
-// that's signed out, which opens its sign-in page in the browser. The
-// gateway's row opens its admin page and a signed-in row's arrow opens that
-// service's page, where it can be signed out (30 Oct: Mike wanted to edit
-// connectors from here, and the gateway already has the pages for it). The
-// runner asks the gateway; the app only asks the runner, which also looks
-// every few minutes by itself. The words are threadbear_core::connectors.
-//
-// It was a panel under the threads with a plug on the activity bar until 11
-// Dec 2026, when Mike moved it into Settings as he rarely opened it. A
-// service that needs signing in puts its dot on the Settings gear instead
-// (rails.rs).
+// Settings › Connectors. Accounts can come from Threadbear or an existing
+// external gateway. Only the runner checks them or configures shared services.
+mod logo;
 use crate::activity_panels::{dot, icon_button, system_green, system_orange, text_line};
 use crate::app::Threadbear;
 use crate::push_button::PushButton;
@@ -20,6 +9,7 @@ use crate::{call, style};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use logo::{logo, service_logo};
 // The zoom-aware px (style.rs), in place of GPUI's.
 use crate::style::px;
 use serde_json::{json, Value};
@@ -34,6 +24,8 @@ pub(crate) struct ConnectorsPanelState {
     /// The refresh button's look at the gateway is on its way.
     pub(crate) refreshing: bool,
     pub(crate) shared: Option<Value>,
+    // The gear redraws frequently. Recompute its tooltip on a status change.
+    pub(crate) sign_in: Option<String>,
     expanded: bool,
     pending: Option<String>,
 }
@@ -77,6 +69,7 @@ impl Threadbear {
                     Err(e) if shown => t.show_error(e.message, cx),
                     Err(_) => {}
                 }
+                t.connectors_panel.sign_in = t.connectors_panel.list().needs_you_line();
                 cx.notify();
             })
             .ok();
@@ -87,6 +80,7 @@ impl Threadbear {
     /// `connectors.updated`.
     pub(crate) fn connectors_updated(&mut self, params: &Value) {
         self.connectors_panel.status = Some(ConnectorsStatus::decode(&params["connectors"]));
+        self.connectors_panel.sign_in = self.connectors_panel.list().needs_you_line();
     }
 
     /// A service's page on the gateway in the browser: its sign-in when it's
@@ -104,53 +98,18 @@ impl Threadbear {
         }
     }
 
-    /// Settings › Connectors' rows, each what it is and its control: the
-    /// gateway first (where it lives or why there's nothing to list, its
-    /// page and refresh), then a row per service.
-    pub(crate) fn connector_rows(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Vec<(AnyElement, AnyElement)> {
-        let status = self.connectors_panel.status.clone();
-        let host = rules::host(status.as_ref());
-        let (fg, secondary) = (style::label_text(cx), style::secondary_text(cx));
-        // Under its name: why there are no services, else when it was last
-        // asked.
-        let nothing = status
-            .as_ref()
-            .is_none_or(|s| s.services.is_empty())
-            .then(|| rules::empty_line(status.as_ref()))
-            .flatten();
-        let checked = status.as_ref().and_then(|s| s.checked_ms).and_then(|at| {
-            use threadbear_core::chrono::TimeZone as _;
-            threadbear_core::chrono::Local
-                .timestamp_millis_opt(at)
-                .single()
-                .map(|d| {
-                    format!(
-                        "Last checked {}.",
-                        threadbear_core::schedules::time_of_day(&d)
-                    )
-                })
-        });
-        let mut gateway = v_flex().gap(px(1.)).child(text_line(
-            host.clone().unwrap_or_else(|| "Gateway".to_owned()),
-            13.,
-            fg,
-        ));
-        if let Some(line) = nothing.or(checked) {
-            gateway = gateway.child(text_line(line, 12., secondary));
-        }
+    /// Keep the configured accounts in one list, ahead of the catalog.
+    pub(crate) fn connector_rows(&self, cx: &mut Context<Self>) -> Vec<(AnyElement, AnyElement)> {
+        let panel = &self.connectors_panel;
+        let page = panel.list();
+        let status = panel.status.as_ref().filter(|s| s.state != "off");
+        let host = rules::host(status).unwrap_or_else(|| "the gateway".to_owned());
         let mut buttons = h_flex().flex_none().gap(px(10.)).items_center();
-        if rules::manage_url(status.as_ref()).is_some() {
-            let tip = format!(
-                "Manage connectors on {}",
-                host.as_deref().unwrap_or("the gateway")
-            );
+        if rules::manage_url(status).is_some() {
             buttons = buttons.child(icon_button(
                 "connectors-manage",
                 "arrow.up.forward.square",
-                tip,
+                format!("Manage connectors on {host}"),
                 false,
                 cx,
                 |t, _, cx| t.open_connectors_admin(cx),
@@ -159,70 +118,165 @@ impl Threadbear {
         buttons = buttons.child(icon_button(
             "connectors-refresh",
             "arrow.clockwise",
-            "Check the gateway again now",
-            self.connectors_panel.refreshing,
+            "Check all connections again",
+            panel.refreshing || panel.pending.is_some(),
             cx,
             |t, _, cx| t.refresh_connectors(true, cx),
         ));
-        let mut rows = vec![(gateway.into_any_element(), buttons.into_any_element())];
-        for service in status.iter().flat_map(|s| s.services.iter()) {
-            rows.push(self.connector_row(service, cx));
+        let mut summary = v_flex().gap(px(2.));
+        let intro = if let Some(remote) = page.remote {
+            if page.active.is_empty() {
+                format!("Shared host at {remote}")
+            } else {
+                format!(
+                    "Connected through {}",
+                    rules::host_name(remote).unwrap_or_else(|| remote.to_owned())
+                )
+            }
+        } else if !page.gateway.is_empty() && page.active.is_empty() {
+            format!("Connected through {host}")
+        } else {
+            "Connect once to use the same account across agents.".to_owned()
+        };
+        summary = summary.child(text_line(intro, 13., style::label_text(cx)));
+        if let Some(line) = panel.gateway_note().or_else(|| {
+            status.and_then(|s| s.checked_ms).and_then(|at| {
+                use threadbear_core::chrono::TimeZone as _;
+                threadbear_core::chrono::Local
+                    .timestamp_millis_opt(at)
+                    .single()
+                    .map(|d| {
+                        format!(
+                            "Last checked {}.",
+                            threadbear_core::schedules::time_of_day(&d)
+                        )
+                    })
+            })
+        }) {
+            summary = summary.child(text_line(line, 12., style::secondary_text(cx)));
+        }
+        if let Some(error) = panel.shared.as_ref().and_then(|s| s["error"].as_str()) {
+            summary = summary.child(text_line(error.to_owned(), 12., system_orange(cx)));
+        }
+        let mut rows = vec![(summary.into_any_element(), buttons.into_any_element())];
+        let mixed = !page.gateway.is_empty() && !page.active.is_empty();
+        for service in &page.gateway {
+            rows.push(self.connector_row(service, false, mixed.then_some(host.as_str()), cx));
+        }
+        for service in &page.active {
+            let local = mixed && page.remote.is_none();
+            rows.push(self.connector_row(service, true, local.then_some("This device"), cx));
+        }
+        let Some(shared) = panel.shared.as_ref() else {
+            return rows;
+        };
+        rows.extend(self.match_rows(shared, cx));
+        if page.available.is_empty() {
+            return rows;
+        }
+        if !page.active.is_empty() || !page.gateway.is_empty() {
+            rows.push((
+                text_line(
+                    "Services you can add on this device",
+                    13.,
+                    style::label_text(cx),
+                )
+                .into_any_element(),
+                self.shared_button(
+                    "expand",
+                    "",
+                    panel.disclosure(),
+                    "Show or hide services you can add on this device",
+                    cx,
+                ),
+            ));
+            if !panel.expanded {
+                return rows;
+            }
+        }
+        for service in &page.available {
+            let logo = service_logo(service);
+            let count = page
+                .gateway
+                .iter()
+                .filter(|s| logo.is_some() && service_logo(s) == logo)
+                .count();
+            let own_app = needs_own_app(shared, &service.id);
+            let hint = match count {
+                0 if own_app => format!("Needs your own {} app", service.title),
+                0 => match service.id.as_str() {
+                    "deepwiki" => "No sign-in needed".into(),
+                    "gmail" | "gcal" => "Google Cloud setup required".into(),
+                    _ => String::new(),
+                },
+                1 => format!("Also on {host}"),
+                _ => format!("{count} accounts on {host}"),
+            };
+            let button = if own_app {
+                self.shared_button(
+                    "setup",
+                    &service.id,
+                    "Set up with an agent",
+                    format!(
+                        "Start a thread that helps you make your own {} app and connect it",
+                        service.title
+                    ),
+                    cx,
+                )
+            } else {
+                self.shared_button(
+                    "enable",
+                    &service.id,
+                    "Add",
+                    format!("Add {} on this device", service.title),
+                    cx,
+                )
+            };
+            let controls = h_flex()
+                .gap(px(10.))
+                .items_center()
+                .child(text_line(hint, 12., style::secondary_text(cx)))
+                .child(button);
+            rows.push((
+                service_label(service, None, false, cx),
+                controls.into_any_element(),
+            ));
         }
         rows
     }
 
-    /// `ConnectorRow`: a mark for its state (green when signed in, matching
-    /// Runners; the accent where Mike has something to do), its name and its
-    /// message, then its state and Connect, or an arrow to its page.
     fn connector_row(
-        &mut self,
+        &self,
         service: &ConnectorService,
+        shared: bool,
+        origin: Option<&str>,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        let (fg, secondary) = (style::label_text(cx), style::secondary_text(cx));
-        let signed_out = service.state == "signed_out";
+        let secondary = style::secondary_text(cx);
         let mark = match service.state.as_str() {
             "signed_out" => style::accent(cx),
             "connected" => system_green(cx).opacity(0.85),
-            "error" => system_orange(cx),
+            "error" | "needs_setup" => system_orange(cx),
             _ => secondary.opacity(0.3),
         };
-        let mut words = v_flex().flex_1().min_w_0().gap(px(1.)).child(
-            text_line(service.title.clone(), 13., fg)
-                .font_weight(if signed_out {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .truncate(),
+        let label = service_label(service, origin, true, cx);
+        let mut control = h_flex().flex_none().gap(px(10.)).items_center().child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(dot(mark))
+                .child(text_line(rules::state_line(service), 13., secondary)),
         );
-        if let Some(message) = service
-            .message
-            .clone()
-            .filter(|_| service.state != "connected")
-        {
-            words = words.child(text_line(message, 12., secondary).line_clamp(3));
-        }
-        let label = h_flex()
-            .id(SharedString::from(format!("connector-row-{}", service.id)))
-            .items_start()
-            .gap(px(8.))
-            // The dot on the name's line.
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(17.))
-                    .flex()
-                    .items_center()
-                    .child(dot(mark)),
-            )
-            .child(words);
-        let mut control = h_flex()
-            .flex_none()
-            .gap(px(10.))
-            .items_center()
-            .child(text_line(rules::state_line(service), 13., secondary));
-        if let Some(title) = rules::button_title(service) {
+        if shared {
+            for (action, title) in self.connectors_panel.actions(service) {
+                let tip = if action == "open" {
+                    format!("Open {} in your browser", service.title)
+                } else {
+                    format!("Stop sharing {} with agents on this device", service.title)
+                };
+                control = control.child(self.shared_button(action, &service.id, title, tip, cx));
+            }
+        } else if let Some(title) = rules::button_title(service) {
             let (me, s) = (cx.entity().downgrade(), service.clone());
             control = control.child(
                 PushButton::new(
@@ -235,40 +289,25 @@ impl Threadbear {
                 }),
             );
         } else if rules::service_url(self.connectors_panel.status.as_ref(), service).is_some() {
-            // A signed-in service has nothing to press, but Mike may want to
-            // sign it out or switch accounts: its page on the gateway has
-            // Disconnect.
             let s = service.clone();
-            let tip = format!(
-                "Open {}'s page on {} to sign out or reconnect",
-                service.title,
-                rules::host(self.connectors_panel.status.as_ref())
-                    .as_deref()
-                    .unwrap_or("the gateway")
-            );
             control = control.child(icon_button(
                 SharedString::from(format!("connector-page-{}", service.id)),
                 "arrow.up.forward",
-                tip,
+                format!("Open {} to sign out or reconnect", service.title),
                 false,
                 cx,
                 move |t, _, cx| t.open_connect(&s, cx),
             ));
         }
-        (label.into_any_element(), control.into_any_element())
+        (label, control.into_any_element())
     }
 
-    // For scripts and the specs.
-
-    /// What Settings › Connectors says, a line each, in the Swift app's dump
-    /// shape.
     pub(crate) fn connectors_dump(&self, cx: &App) -> Value {
-        let status = self.connectors_panel.status.as_ref();
-        let mut lines = vec![rules::host(status).unwrap_or_else(|| "Gateway".to_owned())];
-        if status.is_none_or(|s| s.services.is_empty()) {
-            lines.extend(rules::empty_line(status));
-        }
-        for s in status.iter().flat_map(|s| s.services.iter()) {
+        let panel = &self.connectors_panel;
+        let page = panel.list();
+        let mut lines = vec!["Connectors".to_owned()];
+        lines.extend(panel.gateway_note());
+        for s in &page.gateway {
             lines.push(format!(
                 "{}: {}{}",
                 s.title,
@@ -279,13 +318,14 @@ impl Threadbear {
                 lines.push(format!("  {message}"));
             }
         }
-        if let Some(shared) = &self.connectors_panel.shared {
-            lines.push("Shared connections".to_owned());
-            for s in items(shared, "services")
-                .filter(|s| s["enabled"] == true || self.connectors_panel.expanded)
-            {
-                lines.push(field(s, "title").to_owned());
+        for s in &page.active {
+            let mut line = format!("{}: {}", s.title, rules::state_line(s));
+            for (_, title) in panel.actions(s) {
+                line.push_str(&format!(" [{title}]"));
             }
+            lines.push(line);
+        }
+        if let Some(shared) = &panel.shared {
             for m in items(shared, "matches") {
                 lines.push(format!(
                     "{} · Same account in Codex [{}]",
@@ -295,10 +335,101 @@ impl Threadbear {
                 lines.push(field(m, "action").to_owned());
             }
         }
+        let fresh = page.gateway.is_empty() && page.active.is_empty();
+        if !fresh && !page.available.is_empty() {
+            lines.push(format!(
+                "Services you can add on this device [{}]",
+                panel.disclosure()
+            ));
+        }
+        if fresh || panel.expanded {
+            let shared = panel.shared.as_ref();
+            lines.extend(page.available.iter().map(|s| {
+                if shared.is_some_and(|v| needs_own_app(v, &s.id)) {
+                    format!(
+                        "{}: Needs your own {} app [Set up with an agent]",
+                        s.title, s.title
+                    )
+                } else {
+                    format!("{} [Add]", s.title)
+                }
+            }));
+        }
         json!({
             "shown": self.settings_showing(Tab::Connectors, cx),
             "lines": lines
         })
+    }
+}
+
+fn service_label(
+    service: &ConnectorService,
+    origin: Option<&str>,
+    active: bool,
+    cx: &App,
+) -> AnyElement {
+    let mut words = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(1.))
+        .child(text_line(service.title.clone(), 13., style::label_text(cx)).truncate());
+    if let Some(message) = service
+        .message
+        .as_deref()
+        .filter(|m| active && service.state != "connected" && !m.is_empty())
+    {
+        words = words
+            .child(text_line(message.to_owned(), 12., style::secondary_text(cx)).line_clamp(3));
+    }
+    h_flex()
+        .items_center()
+        .gap(px(8.))
+        .child(logo(service))
+        .child(words)
+        .when_some(origin, |row, host| {
+            row.child(text_line(host.to_owned(), 12., style::secondary_text(cx)))
+        })
+        .into_any_element()
+}
+
+impl ConnectorsPanelState {
+    fn list(&self) -> rules::ConnectorList<'_> {
+        rules::ConnectorList::new(self.status.as_ref(), self.shared.as_ref())
+    }
+
+    fn gateway_note(&self) -> Option<String> {
+        let status = self.status.as_ref();
+        if self.shared.is_some() && status.is_none_or(|s| s.state == "off") {
+            return None;
+        }
+        rules::empty_line(status)
+    }
+
+    fn disclosure(&self) -> &'static str {
+        if self.expanded {
+            "Hide"
+        } else {
+            "Show"
+        }
+    }
+
+    fn actions(&self, s: &ConnectorService) -> Vec<(&'static str, &'static str)> {
+        let state = self.shared.as_ref().and_then(|v| v["state"].as_str());
+        let mut actions = vec![];
+        if matches!(state, Some("running" | "remote")) {
+            actions.push((
+                "open",
+                if s.state == "connected" {
+                    "Manage"
+                } else {
+                    "Connect"
+                },
+            ));
+        }
+        if state != Some("remote") && !self.shared.as_ref().is_some_and(|v| v["managed"] == true) {
+            actions.push(("disable", "Remove"));
+        }
+        actions
     }
 }
 
@@ -357,6 +488,11 @@ pub(crate) fn automation(
     )))
 }
 
+/// A built-in service that works only through an app the user makes
+/// (Slack): Set up with an agent in place of Add (`setup: "agent"`).
+fn needs_own_app(shared: &Value, id: &str) -> bool {
+    items(shared, "services").any(|s| s["id"] == id && s["setup"] == "agent")
+}
 fn items<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     v[key].as_array().into_iter().flatten()
 }
@@ -387,6 +523,8 @@ impl Threadbear {
         } else {
             json!({"action":action,"id":id})
         };
+        let report = !read || self.connectors_panel.refreshing;
+        let setup = action == "setup";
         let client = self.client.clone();
         self.connectors_panel.pending = Some(format!("{action}-{id}"));
         cx.notify();
@@ -396,11 +534,17 @@ impl Threadbear {
                 t.connectors_panel.pending = None;
                 match result {
                     Ok(v) if v["state"] == "unavailable" => t.connectors_panel.shared = None,
-                    Ok(v) => t.connectors_panel.shared = Some(v),
+                    Ok(v) => {
+                        if setup {
+                            t.open_setup_thread(&v, cx);
+                        }
+                        t.connectors_panel.shared = Some(v);
+                    }
                     Err(e) if e.code == -32601 => t.connectors_panel.shared = None,
-                    Err(e) if !read => t.show_error(e.message, cx),
+                    Err(e) if report => t.show_error(e.message, cx),
                     Err(_) => {}
                 }
+                t.connectors_panel.sign_in = t.connectors_panel.list().needs_you_line();
                 cx.notify();
             })
             .ok();
@@ -408,12 +552,42 @@ impl Threadbear {
         .detach();
     }
 
+    /// Set up with an agent: the runner started a thread, which opens in
+    /// the main window, in front.
+    fn open_setup_thread(&mut self, v: &Value, cx: &mut Context<Self>) {
+        let id = field(v, "threadId").to_owned();
+        if id.is_empty() {
+            self.show_error(
+                "The runner didn't say what thread it started.".to_owned(),
+                cx,
+            );
+            return;
+        }
+        // Listed now, so it opens before threads.created.
+        if let Ok(thread) =
+            serde_json::from_value::<threadbear_core::inbox::ThreadSummary>(v["thread"].clone())
+        {
+            if thread.id == id {
+                self.store_reply_summary(thread);
+            }
+        }
+        let (me, window) = (cx.entity().downgrade(), self.main_window);
+        cx.defer(move |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    me.update(cx, |this, cx| this.open_from_outside(id, window, cx))
+                        .ok()
+                })
+                .ok();
+        });
+    }
+
     fn shared_button(
         &self,
         action: &'static str,
         id: &str,
         title: &'static str,
-        tip: &'static str,
+        tip: impl Into<SharedString>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let key = format!("{action}-{id}");
@@ -432,6 +606,10 @@ impl Threadbear {
                         t.shared_request("dismiss", "", cx);
                         t.open_settings(Some(Tab::Connectors), cx);
                     }
+                    "enable" => {
+                        t.connectors_panel.expanded = true;
+                        t.shared_request(action, &id, cx);
+                    }
                     _ => t.shared_request(action, &id, cx),
                 })
                 .ok();
@@ -447,7 +625,7 @@ impl Threadbear {
             13.,
             style::label_text(cx),
         );
-        let info = "Connect once in Threadbear. Switch agents and keep using the same account. Existing PlugBear connections keep working.";
+        let info = "Add a service in Threadbear to use the same account across agents. Your existing connections keep working.";
         let controls = h_flex()
             .gap(px(8.))
             .child(self.shared_button(
@@ -474,9 +652,8 @@ impl Threadbear {
         )
     }
 
-    pub(crate) fn shared_rows(&self, cx: &Context<Self>) -> Option<Vec<(AnyElement, AnyElement)>> {
-        let shared = self.connectors_panel.shared.as_ref()?;
-        let expanded = self.connectors_panel.expanded;
+    fn match_rows(&self, shared: &Value, cx: &Context<Self>) -> Vec<(AnyElement, AnyElement)> {
+        let mut rows = Vec::new();
         let words = |title: String, detail: String| {
             v_flex()
                 .flex_1()
@@ -486,80 +663,6 @@ impl Threadbear {
                 .child(text_line(detail, 12., style::secondary_text(cx)))
                 .into_any_element()
         };
-        if shared["state"] == "remote" {
-            return Some(vec![(
-                words("Shared host".into(), field(shared, "origin").to_owned()),
-                self.shared_button("refresh", "", "Refresh", "Check the configured host", cx),
-            )]);
-        }
-        let buttons = || h_flex().gap(px(8.)).items_center();
-        let mut rows = vec![(
-            words(
-                "Use the same account across agents".into(),
-                shared["error"]
-                    .as_str()
-                    .unwrap_or("Available to Claude and Codex on this runner.")
-                    .into(),
-            ),
-            buttons()
-                .child(self.shared_button(
-                    "expand",
-                    "",
-                    if expanded { "Done" } else { "Add service" },
-                    "Show or hide available services",
-                    cx,
-                ))
-                .child(self.shared_button(
-                    "refresh",
-                    "",
-                    "Refresh",
-                    "Check sign-ins and matching tools",
-                    cx,
-                ))
-                .into_any_element(),
-        )];
-        for s in items(shared, "services") {
-            let enabled = s["enabled"] == true;
-            if !enabled && !expanded {
-                continue;
-            }
-            let id = field(s, "id");
-            let mut controls = buttons();
-            if enabled {
-                if shared["state"] == "running" {
-                    controls = controls.child(self.shared_button(
-                        "open",
-                        id,
-                        if s["state"] == "connected" {
-                            "Manage"
-                        } else {
-                            "Connect"
-                        },
-                        "Open this service in your browser",
-                        cx,
-                    ));
-                }
-                controls = controls.child(self.shared_button(
-                    "disable",
-                    id,
-                    "Remove",
-                    "Stop sharing this service with agents",
-                    cx,
-                ));
-            } else {
-                controls = controls.child(self.shared_button(
-                    "enable",
-                    id,
-                    "Add",
-                    "Make this service available to agents on this runner",
-                    cx,
-                ));
-            }
-            rows.push((
-                words(field(s, "title").into(), field(s, "message").into()),
-                controls.into_any_element(),
-            ));
-        }
         for m in items(shared, "matches") {
             let (title, action) = match_button(m);
             let effect = if action == "undo" {
@@ -597,6 +700,6 @@ impl Threadbear {
                 text_line("Unchanged", 12., style::secondary_text(cx)).into_any_element(),
             ));
         }
-        Some(rows)
+        rows
     }
 }

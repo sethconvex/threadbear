@@ -230,12 +230,8 @@ impl MenuItem {
             children,
         }
     }
-    /// Shown, greyed: a choice that's coming but isn't here yet. None just
-    /// now (the folder's Show as icons was the last).
-    #[allow(
-        dead_code,
-        reason = "none just now; kept for the next choice that's coming"
-    )]
+    /// Shown, greyed: a heading, such as a Chrome profile's name over its
+    /// windows.
     pub(crate) fn disabled(title: impl Into<String>, symbol: &'static str) -> Self {
         Self {
             title: title.into(),
@@ -397,6 +393,10 @@ pub(crate) enum MenuAction {
     OpenInProfile {
         url: String,
         directory: String,
+    },
+    OpenInWindow {
+        url: String,
+        window: String,
     },
     SetWebClick {
         action: threadbear_core::reply_links::WebLinkAction,
@@ -1237,6 +1237,9 @@ impl SidePane {
             MenuAction::OpenInProfile { url, directory } => {
                 crate::open_gate::open_in_chrome_profile(&url, &directory, cx)
             }
+            MenuAction::OpenInWindow { url, window } => {
+                crate::open_gate::open_in_chrome_window(&url, &window, cx)
+            }
             MenuAction::SetWebClick { action } => crate::reply_links::set_web_click(action),
             MenuAction::OpenFolderRow { key, entry } => {
                 self.run_folder_row_action(&key, entry, thread, cx)
@@ -1483,8 +1486,9 @@ impl SidePane {
                 MenuAction::OpenLinkFile { path },
             ));
         } else {
-            let profiles = crate::reply_links::offered_profiles();
-            if profiles.is_empty() {
+            use threadbear_core::reply_links::{ChromeOffer, LinkChoice, LinkMenuEntry};
+            let chrome = crate::reply_links::offered_chrome();
+            if chrome == ChromeOffer::Nothing {
                 // The browser by name where the system says ("Open in Safari").
                 let title = if browser.is_some() {
                     WebLinkAction::Browser.title(browser.as_deref())
@@ -1499,15 +1503,45 @@ impl SidePane {
                     },
                 ));
             }
-            for profile in &profiles {
-                items.push(MenuItem::action(
-                    profile.title(),
+            if let ChromeOffer::Windows(windows) = &chrome {
+                let children = threadbear_core::reply_links::chrome_window_entries(windows)
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        LinkMenuEntry::Note { title, symbol } => {
+                            Some(MenuItem::disabled(title, symbol))
+                        }
+                        LinkMenuEntry::Item {
+                            title,
+                            symbol,
+                            choice: LinkChoice::OpenInWindow(index),
+                        } => Some(MenuItem::action(
+                            title,
+                            symbol,
+                            MenuAction::OpenInWindow {
+                                url: url.to_owned(),
+                                window: windows[index].id.clone(),
+                            },
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                items.push(MenuItem::submenu(
+                    threadbear_core::reply_links::OPEN_IN_CHROME_TITLE,
                     WebLinkAction::Browser.symbol(),
-                    MenuAction::OpenInProfile {
-                        url: url.to_owned(),
-                        directory: profile.directory.clone(),
-                    },
+                    children,
                 ));
+            }
+            if let ChromeOffer::Profiles(profiles) = &chrome {
+                for profile in profiles {
+                    items.push(MenuItem::action(
+                        profile.title(),
+                        WebLinkAction::Browser.symbol(),
+                        MenuAction::OpenInProfile {
+                            url: url.to_owned(),
+                            directory: profile.directory.clone(),
+                        },
+                    ));
+                }
             }
             if core::is_web_page(url) {
                 items.push(MenuItem::action(

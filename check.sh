@@ -67,7 +67,9 @@
 # --runner so self-update checks can still run on a Linux host. The iPhone app's ThreadbearKit
 # tests run with any of the options when ios/ or shared/cases changed
 # (IOS_NEEDS, below), --quick included, so
-# `tb land` runs them (MicTapTests guards a crash the phone hit twice).
+# `tb land` runs them (MicTapTests guards a crash the phone hit twice). The
+# iPhone app itself is built for the simulator the same way when something
+# it compiles changed (IOS_APP_NEEDS, "iphone app build").
 # (The Swift Mac app's build and tests went with app/ and dock/, 2 Dec 2026.)
 #
 # A Swift step that prints nothing for 10 minutes, or runs for an hour, is
@@ -304,16 +306,18 @@ elif [ "$E2E" = 1 ] && [ "$LOCAL" = 0 ]; then
   echo "--e2e runs on this Mac, which has the claude login it needs."
 fi
 
-# Running locally inside a macOS Seatbelt sandbox (Claude's Ask/Auto shell
-# sandbox) breaks steps that nest sandbox-exec (ThreadbearKit,
-# hang_sample_sandbox), ditto --hfsCompression (package_preview) and ps
-# (perf-lock-queue). Fail fast instead of burning tens of minutes on
+# Running locally inside a macOS Seatbelt sandbox breaks steps that nest
+# sandbox-exec (ThreadbearKit, hang_sample_sandbox), ditto --hfsCompression
+# (package_preview) and ps (perf-lock-queue). Threadbear doesn't put a
+# thread's shell in one (Mike, 17 Dec 2026), so it's Claude Code's own
+# sandbox, turned on in the user's Claude settings, a Codex turn's, or
+# another tool's. Fail fast instead of burning tens of minutes on
 # sandbox-only failures; `--only` can still run narrow checks that work there.
 if [ "$(uname -s)" = Darwin ] && [ -z "$ONLY" ] && [ -x /usr/bin/sandbox-exec ] && [ -x /usr/bin/true ]; then
   SANDBOX_ERR="$(/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>&1)"
   if [ $? -ne 0 ] && plain "$SANDBOX_ERR" 'sandbox_apply|Operation not permitted'; then
-    echo "check.sh cannot run locally inside a macOS sandbox (Claude's Ask/Auto shell sandbox blocks nested sandbox-exec, ps and ditto)." >&2
-    echo "Run \`tb land\` (which asks on a card to land outside the sandbox), click Land, switch the thread to Full access, or pass --only for targeted checks." >&2
+    echo "check.sh cannot run locally inside a macOS sandbox, which blocks nested sandbox-exec, ps and ditto. Threadbear doesn't sandbox a thread's shell, so this one is Claude Code's own (turned on under \"sandbox\" in your Claude settings), a Codex turn's, or another tool's." >&2
+    echo "Click Land in Threadbear (from a thread below Full access, \`tb land\` asks on a card instead), turn Claude Code's sandbox off in its settings, send a new message after switching a Codex thread to Full access, or pass --only for targeted checks." >&2
     exit 1
   fi
 fi
@@ -386,6 +390,10 @@ links_out() {
 # didn't have, the kit's tests didn't run as nothing under ios/ had
 # changed, and the iPhone app stopped building on main.
 IOS_NEEDS="^ios/|^shared/cases/$(links_out ios '.')"
+# What the iPhone app's build compiles (ios/Threadbear.xcodeproj): its two
+# targets' synchronized folders (Threadbear/, NotificationService/), their
+# entitlements (Config/) and the three local packages, plus the same links.
+IOS_APP_NEEDS="^ios/(Threadbear|Threadbear\.xcodeproj|NotificationService|Config|ThreadbearKit|SentryBinary|WhisperBinary)/$(links_out ios '.')"
 
 skip() {
   in_part "$1" || return 0
@@ -1243,7 +1251,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   fi
 fi
 # The iPhone app's logic and source checks (ios/ThreadbearKit), on the Mac.
-# The app itself only builds with Xcode; ios/scripts/sim-shots.sh does that.
+# The app itself is built by the step after this one ("iphone app build").
 # Convex's Swift library (convex-swift) ships for Apple silicon only, so
 # on an Intel Mac the kit can't build at all.
 if [ "$RUNNER_ONLY" = 1 ]; then
@@ -1256,6 +1264,51 @@ elif needed "$IOS_NEEDS"; then
   swift_test_step "iphone kit tests" "$ROOT/ios/ThreadbearKit" "${LIMITED[@]}" swift test --disable-keychain
 else
   skip "iphone kit tests" "nothing in ios/ changed"
+fi
+# The iPhone app itself, which the kit's tests never compile: on 18 Dec 2026
+# 8d78cb9a4 landed with ios/Threadbear/Composer.swift declaring LinkChips
+# twice, and the check passed. Built for the simulator with none booted,
+# unsigned, and arm64 only: Convex's libconvexmobile.a has no x86_64 slice,
+# so a generic simulator build fails to link. Its derived data stays between
+# runs, so only a cold build takes minutes: on a check host beside the kit's
+# build folder (THREADBEAR_CHECK_BUILD_DIR, scripts/check-remote.sh),
+# elsewhere in this account's caches, checked private first
+# (ios/scripts/private-dir.mjs; Tinker Desk has two accounts). One
+# Threadbear build at a time on the machine (scripts/one-build.sh), the
+# wait for that outside the step's time limits. Its log is just the errors
+# and xcodebuild's verdict; the whole output is kept beside it.
+iphone_app_build() {
+  local want="$1" full="$LOGS/iphone-app-build-full.log" dd rc
+  shift
+  dd="$("$NODE" "$ROOT/ios/scripts/private-dir.mjs" "$want")" || return 1
+  "$ROOT/scripts/one-build.sh" "${LIMITED[@]}" "$@" -derivedDataPath "$dd" build >"$full" 2>&1
+  rc=$?
+  sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$full" | grep -E '(^| )error:|^\*\* BUILD (SUCCEEDED|FAILED)|^limit-step:' | awk '!seen[$0]++' | head -n 40
+  if [ "$rc" != 0 ]; then
+    grep -qE '(^| )error:' "$full" || tail -n 30 "$full"
+    echo "xcodebuild's whole output: $full"
+  fi
+  return "$rc"
+}
+if [ "$RUNNER_ONLY" = 1 ]; then
+  :
+elif ! in_part "iphone app build"; then
+  :
+elif ! needed "$IOS_APP_NEEDS"; then
+  skip "iphone app build" "nothing the iPhone app builds from changed"
+elif [ -n "$NO_XCODE" ] || ! command -v xcodebuild >/dev/null 2>&1; then
+  printf 'skip  %-20s (needs Xcode, which isn'"'"'t here)\n' "iphone app build"
+elif ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  printf 'skip  %-20s (Xcode here has no iOS Simulator SDK)\n' "iphone app build"
+else
+  if [ -n "${THREADBEAR_CHECK_BUILD_DIR:-}" ]; then
+    IOS_APP_DD="$THREADBEAR_CHECK_BUILD_DIR/iphone-app"
+  else
+    IOS_APP_DD="$HOME/Library/Caches/Threadbear/ios-builds/check"
+  fi
+  step "iphone app build" "$ROOT/ios" iphone_app_build "$IOS_APP_DD" xcodebuild -project Threadbear.xcodeproj \
+    -scheme Threadbear -configuration Debug -sdk iphonesimulator -arch arm64 ONLY_ACTIVE_ARCH=YES \
+    CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
 fi
 if [ "$E2E" = 1 ]; then
   # Claude's first, then Codex's (codex*.e2e.test.ts: the conversation

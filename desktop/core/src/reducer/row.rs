@@ -27,6 +27,9 @@ pub struct Row {
     /// Shown inside an open work group. Set on display rows only; the same
     /// item renders differently there.
     pub in_group: bool,
+    /// When the event that made it happened (its `ts`), kept for the rows that
+    /// show a time: a system note's pill says it.
+    pub at: Option<String>,
 }
 
 impl Row {
@@ -38,6 +41,7 @@ impl Row {
             turn_id,
             content,
             in_group: false,
+            at: None,
         }
     }
 
@@ -257,7 +261,7 @@ impl UserMessage {
         if let Some(at) = body.rfind(FOUND) {
             let found = crate::thread_find::markdown_words(&body[at + FOUND.len()..]);
             if let Some(line) = found.lines().map(str::trim).find(|l| !l.is_empty()) {
-                return clip(line);
+                return clip(&found_words(line));
             }
             return first_sentence(&body[..at]);
         }
@@ -361,6 +365,19 @@ fn first_sentence(markdown: &str) -> String {
         .min()
         .map_or(line.len(), |at| at + 1);
     clip(&line[..end])
+}
+
+/// A check's line as words: a check that prints tab-separated fields after
+/// its words ("PR #65178 changed: OPEN\t2\t2\t893d05f92c81…") keeps only
+/// the words, as the fields drew as wide gaps and a commit's whole hash on
+/// the folded line (Mike, 18 Dec 2026); the whole output is in the opened
+/// message. Runs of spaces close up too.
+fn found_words(line: &str) -> String {
+    let words = match line.split_once('\t') {
+        Some((before, _)) if !before.trim().is_empty() => before,
+        _ => line,
+    };
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// At most 300 characters: the line truncates long before that, and a

@@ -1039,9 +1039,10 @@ impl SettingsWindow {
 
         // Connectors has the accent dot while a service needs signing in, as
         // the gear on the activity bar has (rails.rs), and says which.
-        let connectors_need = self.app.upgrade().and_then(|a| {
-            threadbear_core::connectors::needs_you_line(a.read(cx).connectors_panel.status.as_ref())
-        });
+        let connectors_need = self
+            .app
+            .upgrade()
+            .and_then(|a| a.read(cx).connectors_panel.sign_in.clone());
         let mut nav_items: Vec<AnyElement> = Vec::new();
         for tab in Tab::ALL {
             if tab.divider_before() {

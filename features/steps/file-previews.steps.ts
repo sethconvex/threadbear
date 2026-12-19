@@ -73,7 +73,7 @@ When('I pick {string} from the pane\'s Markdown menu', async function (this: Thr
 });
 
 When('I look for {string} in the pane\'s file', async function (this: ThreadbearWorld, words: string) {
-  await this.until('a text file in the pane', (d) => ['markdown', 'code', 'text'].includes(pane(d)?.previewKind ?? '') && pane(d)?.previewText);
+  await this.until('a text file in the pane', (d) => ['markdown', 'code', 'text', 'patch'].includes(pane(d)?.previewKind ?? '') && pane(d)?.previewText);
   await this.app.do({ cmd: 'preview', find: words });
 });
 

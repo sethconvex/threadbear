@@ -9,7 +9,7 @@ reminder: 8ef58477
 
 ## What it does
 
-Tasks opens on work grouped by status. Save an idea for later with Shift-Command-N on Mac. It can belong to several projects or none. Comments and changes stay with the task, and a thread shows which tasks it changed and which are still open. Filter projects by open work or sort them by name, activity or open count. Agents track substantial work and independent follow-ups. You can save suggestions from the Done card to Backlog. The librarian links work it recognises. On a connected runner the phone and website can save tasks while the Mac sleeps.
+Tasks opens on one list, newest added first, that you can sort and group. Save an idea for later with Shift-Command-N on Mac. It can belong to several projects or none. Comments and changes stay with the task, and a thread shows which tasks it changed and which are still open. Filter projects by open work or sort them by name, activity or open count. The top level of the list is yours: an agent adds a task there only when you ask, and otherwise suggests it as a follow-up on the Done card that you can save to Backlog. Under your tasks, agents add milestones and research as subtasks, each with why. The librarian links work it recognises. On a connected runner the phone and website can save tasks while the Mac sleeps.
 
 ## Lives in
 

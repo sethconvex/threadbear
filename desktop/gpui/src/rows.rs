@@ -11,6 +11,7 @@ mod images;
 mod lab_review;
 pub(crate) mod list;
 pub(crate) mod markdown;
+mod note;
 mod parts;
 mod review_note;
 pub(crate) use markdown::reading_style;
@@ -89,6 +90,9 @@ pub(crate) struct RowsState {
     /// Each gap row's words as last drawn, by row id, for `dump` (work.rs).
     #[cfg(feature = "automation")]
     pub(crate) gap_labels: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// Each system note's opened box as last measured, by row id, for its
+    /// spring open and closed (note.rs).
+    pub(crate) note_heights: HashMap<String, std::rc::Rc<std::cell::Cell<f32>>>,
 }
 
 /// Where a thread was reading, kept across opening other threads (the pane is
@@ -295,7 +299,7 @@ impl ThreadPane {
                 div().into_any_element()
             }
             RowContent::Note(note) if row.in_group => self.grouped_note_row(ix, &row, note, cx),
-            RowContent::Note(note) => self.note_row(&row, note, cx),
+            RowContent::Note(note) => self.note_row(ix, &row, note, cx),
             RowContent::Error { message, kind } => self.error_row(message, *kind, cx),
             RowContent::Group(group) => self.group_row(ix, &row, group, cx),
             RowContent::Working(status) => self.working_row(status.started_at, window, cx),
@@ -954,6 +958,7 @@ impl ThreadPane {
         };
         let text = self
             .linked_text(&doc, &row.id, cx)
+            .when(local, |text| text.plugin(markdown::pictures::Pictures))
             .plugin(crate::task_pills::Pills {
                 row: row.id.clone(),
                 tasks,
@@ -1062,29 +1067,6 @@ impl ThreadPane {
                     .child(words),
             )
             .into_any_element()
-    }
-
-    /// A quiet centred system note.
-    fn note_row(&mut self, row: &Row, note: &str, cx: &mut Context<Self>) -> AnyElement {
-        let quiet = style::quiet_text(cx);
-        // A block as wide as the column, centred line by line. It used to be
-        // a flex row centring a text box with no width of its own, so a long
-        // note (the same-work one naming several threads) never wrapped and
-        // ran off both sides of the window (13 Nov).
-        let content = div()
-            .py(px(ROW_TOP))
-            .w_full()
-            .text_size(px(size::SMALL))
-            .line_height(px(17.))
-            .text_color(quiet)
-            .text_center()
-            .child(note.to_owned());
-        // A line naming something that acts by itself (the quiet inbox)
-        // says what it is on hover.
-        match row.content.note_tip() {
-            Some(tip) => row_wrap(row, content.id(SharedString::from(row.id.clone())).tip(tip)),
-            None => row_wrap(row, content),
-        }
     }
 
     /// A failed turn's message in its pink box, and what to do about it when
@@ -1198,6 +1180,13 @@ impl ThreadPane {
                 }
             }
         }
+        // The thread's tasks, for a `#N` in a done card's row, read here as
+        // the card can't read this pane while it's being drawn.
+        let tasks = if asks.is_done() {
+            self.task_pills(usize::MAX, cx)
+        } else {
+            Default::default()
+        };
         let body = self.composer.update(cx, |composer, cx| {
             composer.render_transcript_open_card(
                 asks,
@@ -1206,6 +1195,7 @@ impl ThreadPane {
                 hides_done_archive,
                 is_archived,
                 link_cards,
+                tasks,
                 window,
                 cx,
             )

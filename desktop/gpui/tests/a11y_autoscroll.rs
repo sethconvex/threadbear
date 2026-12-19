@@ -7,21 +7,26 @@
 // Debug builds abort on a repeated accessibility id.
 
 use gpui_kit::{
-    canvas, div, list, point, px, AppContext as _, Bounds, Context, InteractiveElement as _,
+    canvas, div, list, point, px, Bounds, Context, FocusHandle, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, TestAppContext, Window,
 };
 
-struct Transcript(ListState);
+struct Transcript(ListState, FocusHandle);
 
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.1.clone();
         div().id("transcript").role(Role::List).size_full().child(
-            list(self.0.clone(), |ix, _, _| {
+            list(self.0.clone(), move |ix, _, _| {
+                let mut button = div().id(("copy", ix)).role(Role::Button).size(px(20.));
+                if ix == 1 {
+                    button = button.track_focus(&focus);
+                }
                 div()
                     .h(px(400.))
                     .w_full()
-                    .child(div().id(("copy", ix)).role(Role::Button).size(px(20.)))
+                    .child(button)
                     .child(
                         canvas(
                             move |bounds, window, _| {
@@ -47,9 +52,11 @@ impl Render for Transcript {
 fn rows_drawn_again_to_autoscroll_keep_one_accessibility_node_each(cx: &mut TestAppContext) {
     let state = ListState::new(4, ListAlignment::Top, px(10.));
     let shown = state.clone();
-    let (_, cx) = cx.add_window_view(move |window, _| {
+    let (_, cx) = cx.add_window_view(move |window, cx| {
         window.activate_a11y_for_test();
-        Transcript(shown)
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Transcript(shown, focus)
     });
     cx.simulate_resize(gpui_kit::size(px(300.), px(600.)));
     cx.run_until_parked();
@@ -68,5 +75,28 @@ fn rows_drawn_again_to_autoscroll_keep_one_accessibility_node_each(cx: &mut Test
     let tree = cx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap();
-    assert_eq!(tree.matches("Button").count(), 2, "{tree}");
+    // A retry can leave the same button twice in the parent's child list
+    // even if the tree contains just one node for that button.
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let nodes = tree["nodes"].as_object().unwrap();
+    assert_eq!(
+        nodes
+            .values()
+            .filter(|n| n["aria"]["role"] == "Button")
+            .count(),
+        2,
+        "{tree}"
+    );
+    let list = nodes
+        .values()
+        .find(|n| n["aria"]["role"] == "List")
+        .unwrap();
+    let children = list["children"].as_array().unwrap();
+    assert_eq!(children.len(), 2, "{tree}");
+    assert_ne!(children[0], children[1], "{tree}");
+    assert_eq!(tree["gpui_focus"], children[1], "{tree}");
+    for child in children {
+        let button = &nodes[child.as_str().unwrap()];
+        assert_eq!(button["aria"]["role"], "Button", "{tree}");
+    }
 }

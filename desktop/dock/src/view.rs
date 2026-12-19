@@ -543,7 +543,7 @@ impl DockView {
             {
                 // A double-click that didn't move zooms the window (Swift's
                 // HoldDrag.ended).
-                window.zoom_window();
+                platform::toggle_zoom(window, cx);
             }
             _ => {}
         }
@@ -1130,9 +1130,9 @@ impl DockView {
                     .top_0()
                     .bottom_0()
                     .w(px(leading))
-                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                         if e.click_count == 2 {
-                            window.zoom_window();
+                            platform::toggle_zoom(window, cx);
                         } else {
                             window.start_window_move();
                         }
@@ -1604,9 +1604,9 @@ impl DockView {
                     .id("dock-corner-window")
                     .flex_1()
                     .h_full()
-                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                         if e.click_count == 2 {
-                            window.zoom_window();
+                            platform::toggle_zoom(window, cx);
                         } else {
                             window.start_window_move();
                         }

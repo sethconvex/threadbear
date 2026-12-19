@@ -56,6 +56,14 @@ Then('the Inbox is sorted oldest first', async function (this: ThreadbearWorld) 
   await this.until('the oldest-first sort', (d) => d.sidebar.sort === 'oldest');
 });
 
+When('I sort the Inbox by priority', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'sort', order: 'priority' });
+});
+
+Then('the Inbox is sorted by priority', async function (this: ThreadbearWorld) {
+  await this.until('the priority sort', (d) => d.sidebar.sort === 'priority');
+});
+
 // The sort button's menu through a real click on it ("Sort: Needs you
 // first" is its tip), its lines as they read, "[x] " before a ticked one.
 When('I open the Inbox\'s sort menu', async function (this: ThreadbearWorld) {

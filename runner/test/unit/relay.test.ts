@@ -1950,14 +1950,6 @@ test('remote usage uses its effective pools, including local defaults', async ()
   assert.equal(old.usagePools, undefined);
 });
 
-test('a remote coordinator remains a coordinator while its transcript is open', async () => {
-  const h = harness({ row: () => ({ ...idle, share: { access: 'link', slug: 'abc' } }) });
-  h.remote.threads[0]!.coordinatorProjectId = 'p_threadbear';
-  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
-  const update = h.published.find((n) => (n as { method: string }).method === 'thread.updated');
-  assert.equal((update as { params: { thread: { coordinatorProjectId?: string } } }).params.thread.coordinatorProjectId, 'p_threadbear');
-});
-
 test('forget stops a live relay watch and ignores late Convex callbacks', async () => {
   const h = harness();
   h.subscribed.add(T);
@@ -2278,4 +2270,23 @@ test('a share reply sent during an index gap does not swallow the deferred link'
   h.relay.overlay(h.remote);
   const updates = h.published.slice(before) as { method: string; params: { thread: { share?: unknown } } }[];
   assert.deepEqual(updates.filter((u) => u.method === 'thread.updated').map((u) => u.params.thread.share), [share]);
+});
+
+test('the Mac still hears a slow cloud wake succeed or fail after a normal send or create would time out', async () => {
+  const h = harness();
+  h.remote.runners[0]!.wakeUntil = h.clock.now() + 120_000;
+  const sent = h.relay.call(T, 'threads.send', { threadId: T, text: 'wake up' });
+  const made = h.relay.create('mac-mini', { text: 'new thread' });
+  const failure = assert.rejects(sent, /cloud connection/);
+  const success = assert.doesNotReject(made);
+  await new Promise((r) => setImmediate(r));
+  h.clock.advance(70_000);
+  const subs = h.subs.get('relay:commandState')!;
+  for (const sub of subs) {
+    assert.equal(sub.closed, false);
+    const command = h.calls.filter((c) => c.fn === 'relay:queueCommand')[subs.indexOf(sub)]!;
+    sub.onUpdate(command.args.kind === 'send' ? { state: 'failed', note: 'cloud connection' } : { state: 'done', threadId: 'fresh' });
+  }
+  await Promise.all([failure, success]);
+  assert.equal(subs.length, 2);
 });

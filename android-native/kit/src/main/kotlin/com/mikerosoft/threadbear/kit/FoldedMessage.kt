@@ -59,8 +59,8 @@ object FoldedMessage {
         val body = (if (m.isFromSchedule) ScheduledHeader.parse(m.text)?.body else m.agentHeader?.body) ?: m.text
         val at = body.lastIndexOf(FOUND)
         if (at >= 0) {
-            val line = firstLine(markdownWords(body.substring(at + FOUND.length)))
-            if (line != null) return clip(line)
+            val line = firstLine(markdownWords(body.substring(at + FOUND.length)))?.let(::firstField)
+            if (!line.isNullOrEmpty()) return clip(line)
             return firstSentence(body.substring(0, at))
         }
         return firstSentence(body)
@@ -81,6 +81,16 @@ object FoldedMessage {
         val end = listOf(". ", "? ", "! ").map { line.indexOf(it) }.filter { it >= 0 }.minOrNull()?.plus(1) ?: line.length
         return clip(line.substring(0, end))
     }
+
+    /**
+     * A check's line up to its first tab, runs of spaces closed up: `gh`'s
+     * tab-separated fields ("PR #65178 changed: OPEN\t2\t2\t893d05f9…") ran
+     * the folded line long with numbers and hashes (thread 9390dd2c, 18 Dec
+     * 2026). The opened message still has them all.
+     */
+    private fun firstField(line: String): String = line.substringBefore('\t').replace(spaces, " ").trim()
+
+    private val spaces = Regex(" {2,}")
 
     private fun firstLine(words: String): String? = words.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
 

@@ -29,15 +29,13 @@ use threadbear_core::projects::{self as rules, Project, TextField, Update};
 /// Which sub-view of an open project is active in the main panel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ProjectSubView {
-    /// Top-level project click: Coordinator chat when coordinated, else Brief.
+    /// Top-level project click: the project's page.
     #[default]
     Home,
     Threads,
     PullRequests,
     /// Full-width Linear Tasks workspace, optionally filtered to a List.
     Tasks(Option<String>),
-    /// Project Brief (Goals, State, Notes, Folders, Patches) even when coordinated.
-    Brief,
 }
 
 impl ProjectSubView {
@@ -47,7 +45,6 @@ impl ProjectSubView {
             Self::Threads => "threads",
             Self::PullRequests => "pullRequests",
             Self::Tasks(_) => "tasks",
-            Self::Brief => "brief",
         }
     }
 }
@@ -105,8 +102,6 @@ pub(crate) struct ProjectsState {
     /// collapsed so the list stays compact; clicking a project's count or
     /// chevron unfolds its threads.
     pub(crate) expanded: HashSet<String>,
-    /// The sidebar's Coordinated and Other projects groups, folded away.
-    pub(crate) folded_groups: HashSet<&'static str>,
     /// How many archived threads each project shows in the sidebar.
     pub(crate) archived_shown: HashMap<String, usize>,
     /// What's under the pointer in the project views (a heading, a card, a
@@ -215,12 +210,6 @@ impl Threadbear {
         let Some(project) = self.open_project() else {
             return self.open_thread().cloned();
         };
-        if let Some(coordinator) = self.coordinator_for_project(&project.id) {
-            return self
-                .threads
-                .get(&coordinator.thread_id)
-                .map(|t| (**t).clone());
-        }
         if let Some((id, made)) = self.projects.pane_cache.borrow().as_ref() {
             if *id == project.id {
                 return made.clone();
@@ -281,7 +270,6 @@ impl Threadbear {
         let prev = self.projects.open.clone();
         if prev.as_deref() != Some(id) {
             self.refocus_kept_draft(id);
-            self.refresh_task_board(id, cx);
             if self.project_tasks_on() {
                 if let Some(old_id) = prev {
                     self.projects.expanded.remove(&old_id);
@@ -293,7 +281,6 @@ impl Threadbear {
         }
         self.projects.open = Some(id.to_owned());
         self.projects.subview = ProjectSubView::Home;
-        self.coordinators.tab = crate::coordinators::Tab::Conversation;
         self.shows_home = false;
         self.note_navigation();
         cx.notify();
@@ -312,7 +299,6 @@ impl Threadbear {
         let prev = self.projects.open.clone();
         if prev.as_deref() != Some(id) {
             self.refocus_kept_draft(id);
-            self.refresh_task_board(id, cx);
             if self.project_tasks_on() {
                 if let Some(old_id) = prev {
                     self.projects.expanded.remove(&old_id);
@@ -325,22 +311,14 @@ impl Threadbear {
         match &subview {
             ProjectSubView::Tasks(Some(list)) => {
                 self.tasks.list_filter.insert(id.to_owned(), list.clone());
-                self.coordinators.tab = crate::coordinators::Tab::Tasks;
             }
             ProjectSubView::Tasks(None) => {
                 self.tasks.list_filter.remove(id);
-                self.coordinators.tab = crate::coordinators::Tab::Tasks;
             }
             ProjectSubView::PullRequests => {
                 self.load_project_prs(id, false, cx);
             }
-            ProjectSubView::Threads => {
-                self.coordinators.tab = crate::coordinators::Tab::Threads;
-            }
-            ProjectSubView::Home => {
-                self.coordinators.tab = crate::coordinators::Tab::Conversation;
-            }
-            ProjectSubView::Brief => {}
+            ProjectSubView::Threads | ProjectSubView::Home => {}
         }
         self.projects.open = Some(id.to_owned());
         self.projects.subview = subview;
@@ -1500,7 +1478,7 @@ impl Threadbear {
 
     /// The open page in the dump (`AppDump.project`).
     #[cfg(feature = "automation")]
-    pub(crate) fn project_page_dump(&self) -> Value {
+    pub(crate) fn project_page_dump(&self, cx: &App) -> Value {
         let Some(project) = self.open_project() else {
             return Value::Null;
         };
@@ -1513,6 +1491,13 @@ impl Threadbear {
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
             "archived": project.archived,
+            "goals": TextField::Goals.text(project),
+            // A text section's draft while its box is open, on any project's page.
+            "editing": self.projects.editing.as_ref().map(|e| json!({
+                "project": e.project,
+                "field": e.field.title(),
+                "draft": e.input.read(cx).value().to_string(),
+            })),
             "tasks": self.project_tasks_dump(&project.id),
             "prs": match self.projects.prs.get(&project.id) {
                 Some(crate::project_prs::ProjectPrsLoad::Ready { prs, .. }) => json!(prs.iter().map(|p| p.title.clone()).collect::<Vec<_>>()),
@@ -1520,41 +1505,6 @@ impl Threadbear {
             },
         })
     }
-}
-
-/// A project's icon with the ring that marks its coordinator's own thread,
-/// `gap` out from its edge; grey while the coordinator's paused. Drawn over
-/// the icon's own box, so rows keep their height.
-pub(crate) fn coordinator_ringed(
-    icon: AnyElement,
-    size: f32,
-    gap: f32,
-    paused: bool,
-    cx: &App,
-) -> AnyElement {
-    let width = (size * 0.07).clamp(1.5, 2.5);
-    let out = gap + width;
-    let color = if paused {
-        style::faint_text(cx)
-    } else {
-        style::coordinator_ring(cx)
-    };
-    div()
-        .relative()
-        .flex_none()
-        .size(px(size))
-        .child(icon)
-        .child(
-            div()
-                .absolute()
-                .top(px(-out))
-                .left(px(-out))
-                .size(px(size + 2. * out))
-                .rounded(px(size * 0.24 + out))
-                .border(px(width))
-                .border_color(color),
-        )
-        .into_any_element()
 }
 
 /// `ProjectIconView`: the project's picture, else its symbol, else the title's

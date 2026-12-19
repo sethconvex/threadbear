@@ -13,6 +13,14 @@ and everything is an important part of that".
 It takes over from full sync (docs/convex-backend.md, "Full sync"), and it
 changes what the Agent Archive add-on is for (docs/agent-archive-plan.md).
 
+**18 Dec 2026:** parked, and partly replaced. Mike asked for what Agent
+Archive does to be built into Threadbear, so searching every word of
+every thread from any computer is now docs/archive-search-plan.md. That
+plan keeps this one's text chunks (its stage 1, with changes), and drops
+the digest, "Tool output is never indexed in Convex", "Not Agent
+Archive" and a store of the user's own. Pictures, clips and old message
+rows stay as written here, not started.
+
 ## The idea
 
 Tool output, tool input, reasoning and diffs never become database rows.

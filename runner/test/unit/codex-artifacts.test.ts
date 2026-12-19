@@ -307,6 +307,17 @@ test('real npm provenance binds the Codex tag, package and platform before any d
   assert.throws(() => verifyCodexBundle(unlogged, version, 'darwin-arm64'));
 });
 
+test('a file read within a clock tick of its last change is re-read next time, not trusted from the cache', async (t) => {
+  // Linux stamps times from a coarse clock, so a same-size rewrite in the
+  // tick a read began in keeps the file's identity: that read isn't reused.
+  const { folder } = install();
+  const file = path.join(folder, ARCHIVES, 'launcher.tgz');
+  assert.equal((await digestArchive(file)).racy, true);
+  const later = Date.now() + 10_000;
+  t.mock.method(Date, 'now', () => later);
+  assert.equal((await digestArchive(file)).racy, false);
+});
+
 test('signed SHA-512 digests also protect reused archives and extracted files', () => {
   const { folder, pins, binary } = install();
   for (const target of Object.keys(pins)) pins[target] = crypto.createHash('sha512').update(fs.readFileSync(path.join(folder, ARCHIVES, target + '.tgz'))).digest('hex');

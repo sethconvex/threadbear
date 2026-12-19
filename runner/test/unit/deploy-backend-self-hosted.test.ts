@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { tmpDir } from '../helpers/tmp.ts';
 import { testSkippedOnWindows } from '../helpers/platform.ts';
@@ -14,6 +15,8 @@ import { backendRepo } from '../helpers/backend-repo.ts';
 const test = testSkippedOnWindows("deploy-backend.mjs deploys Mike's own Convex backend from a Mac (its PATH is /usr/bin:/bin), and isn't ported to Windows");
 
 const checkout = path.resolve(import.meta.dirname, '../../..');
+// The paths each deploy's tree is made of, as the deploy has them.
+const { FUNCTION_PATHS, SITE_PATHS } = (await import(pathToFileURL(path.resolve(import.meta.dirname, '../../scripts/backend-snapshot.mjs')).href)) as { FUNCTION_PATHS: string[]; SITE_PATHS: string[] };
 const repo = backendRepo();
 
 function deploy(home: string, ...args: string[]) {
@@ -79,15 +82,16 @@ test('a deploy key and a self-hosted key together stop the deploy', () => {
   assert.match(r.stderr, /Both .* are here/);
 });
 
-// As deploy-backend.mjs treeOf: the object hashes of the paths at HEAD, joined.
+// As deploy-backend.mjs treeOf: the object hashes of the paths at HEAD,
+// joined, from the same lists the deploy uses (backend-snapshot.mjs).
 function joinHashes(out: string): string {
   return out.split('\n').filter(Boolean).map((l) => l.split(/\s+/)[2]).join('+');
 }
 function functionsTree(): string {
-  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts', 'runner/src/schedule-authority.ts', 'runner/src/artifact-tables.ts', 'runner/src/project-task-limits.ts'], { encoding: 'utf8' }).stdout);
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', ...FUNCTION_PATHS], { encoding: 'utf8' }).stdout);
 }
 function siteTree(): string {
-  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'web', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts'], { encoding: 'utf8' }).stdout);
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', ...SITE_PATHS], { encoding: 'utf8' }).stdout);
 }
 
 test('the website is built again when the backend address changes, even with the same code', () => {

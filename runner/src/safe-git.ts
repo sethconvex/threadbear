@@ -136,7 +136,7 @@ export function untrustedGitSync(dir: string, args: readonly string[]): string {
 //   owner's own, and it doesn't lazy fetch (GIT_NO_LAZY_FETCH).
 // Every name above comes from a listing of the repo's config, so the
 // command must read that same config: a process that can write the repo
-// (an Ask thread's sandboxed shell) adding `filter.<new>.clean` or a
+// (an Ask thread's shell) adding `filter.<new>.clean` or a
 // `hook.<new>.*` between the listing and the command had git run it as
 // the owner (Daybreak 228, 5 Dec 2026). So in a repository the listing and
 // the command both read a private copy (snapshotGit, below), and only
@@ -741,8 +741,20 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   };
   const push = sub === 'push';
   let specs: string[];
-  if (sub === 'clone') specs = read.positionals.slice(0, 1);
-  else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
+  if (sub === 'clone') {
+    specs = read.positionals.slice(0, 1);
+    const url = specs[0];
+    if (!url || !read.known) throw refuse("it couldn't determine the clone source.");
+    // --get-url applies the owner's rewrites without contacting the remote.
+    // Clone has no source repository. In particular a folder named
+    // 'origin' must not resolve to the enclosing repo's remote.
+    const cwd = snapshotRoot();
+    const effective = yield { cwd, args: [...LISTING_GIT_CONFIG, 'ls-remote', '--get-url', '--', url], env: { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd) }, timeoutMs };
+    const address = effective.stdout.replace(/\r?\n$/, '');
+    if (!effective.ok || !address || /[\r\n]/.test(address)) throw refuse("it couldn't resolve the clone source.");
+    if (localAddress(address) && address !== url) throw refuse('a network clone must stay on HTTPS or SSH and local sources must be named directly. Check your Git URL rewrites.');
+    specs = [address];
+  } else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
   else if (sub === 'fetch' && read.multiple) specs = read.positionals.length ? read.positionals : yield* remoteNames();
   // No repository named: git uses exactly one, the branch's choice
   // (fetch.all is pinned off and remote groups refused, so nothing else can
@@ -868,13 +880,18 @@ const SNAPSHOT_CAP = 16 * 1024 * 1024;
 // list and prune name the main worktree by its git folder; clone and init
 // make a repository rather than use one.
 function snapshotted(sub: string, rest: readonly string[]): boolean {
-  if (process.platform === 'win32') return false; // no Ask/Auto shell sandbox there (adapter.ts, Daybreak 195)
+  // Not on Windows, where it was left out when restricted shells there had
+  // no sandbox (Daybreak 195). On a Mac and Linux it stays now that they
+  // have none either (Mike, 17 Dec 2026): a shell has to reach into the
+  // runner's own folder for the copy, which Auto's rules forbid, rather
+  // than the repo it works in.
+  if (process.platform === 'win32') return false;
   if (['rev-parse', 'config', 'clone', 'init'].includes(sub)) return false;
   return !(sub === 'worktree' && ['list', 'prune'].includes(rest[0] ?? ''));
 }
 // The runner's data dir, as main.ts names it (the one secrets-guard.ts
 // keeps threads from writing); else as config.ts would find it. Never the
-// temp folder, which a thread's sandbox can write.
+// temp folder, which any thread can write.
 // And how it tells one of its secrets (fsutil.ts isRunnerSecret), which
 // this file, also run on its own (format-replay.ts), doesn't import.
 let snapshotHome: string | undefined;
@@ -896,7 +913,7 @@ function snapshotRoot(): string {
 }
 // A regular file's bytes, or undefined when there's none (or it isn't one:
 // a fifo would hang git as it would this, and a link isn't followed). Opened
-// without waiting. The copy is somewhere a thread's sandbox may read, so
+// without waiting. The copy is somewhere a thread's shell may read, so
 // never one of the runner's secrets, whatever name it has here (Codex's
 // third review).
 function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | undefined {
@@ -1539,11 +1556,9 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       // switched since the check (git reads HEAD again) or an owner's
       // insteadOf to a local mirror can't make it local, whose server would
       // run without serverCommand (Gemini's third and eighth reviews,
-      // Codex's eighth). Not a clone, whose address is classified before
-      // the owner's url.insteadOf applies and which has no repo config.
-      // And one that may not use the network can't reach anything then
-      // (Gemini's ninth review).
-      if (transport === 'network' && sub !== 'clone') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
+      // Codex's eighth). This also holds if the config changes between
+      // ls-remote --get-url and clone.
+      if (transport === 'network') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
       config = transport === 'local' ? repoProofConfig(entries.filter((e) => TRUSTED_SCOPES.has(e.scope) || !/^http\./.test(e.key)), 'bundle') : repoProofConfig(entries, opts.network);
     } catch (e) {
       return { result: { ok: false, code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) } };

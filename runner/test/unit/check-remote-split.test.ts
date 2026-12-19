@@ -171,6 +171,8 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
     copy('scripts/check-remote.sh', 0o755);
     copy('runner/scripts/find-node.sh');
     copy('scripts/limit-step.mjs');
+    copy('scripts/one-build.sh', 0o755);
+    copy('ios/scripts/private-dir.mjs');
     copy('runner/test/helpers/failed-files-reporter.mjs');
     put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
     put('runner/node_modules/.package-lock.json', '{}');
@@ -185,6 +187,10 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
     put('ios/ThreadbearKit/.keep', '');
     put('bin/swift', '#!/bin/bash\n', 0o755);
     put('bin/cargo', '#!/bin/bash\n', 0o755);
+    // The iPhone app's build: xcrun stands in too, so it runs where Xcode
+    // isn't installed as well, and skips only on Linux (no xcode-select).
+    put('bin/xcodebuild', '#!/bin/bash\n', 0o755);
+    put('bin/xcrun', '#!/bin/bash\n', 0o755);
     const list = path.join(root, '.changed');
     fs.writeFileSync(list, 'runner/src/x.ts\nios/ThreadbearKit/X.swift\ndesktop/core/src/x.rs\n');
     const check = (flags: string[]) => {
@@ -208,7 +214,7 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
       assert.ok(lin.steps.includes(name), `${name}: ${lin.out}`);
       assert.ok(!mac.steps.includes(name), `${name}: ${mac.out}`);
     }
-    for (const name of ['iphone kit tests']) {
+    for (const name of ['iphone kit tests', 'iphone app build']) {
       assert.ok(mac.steps.includes(name), `${name}: ${mac.out}`);
       assert.ok(!lin.steps.includes(name), `${name}: ${lin.out}`);
     }
@@ -229,12 +235,12 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
   }
 });
 
-test("every Swift step of check.sh is the Mac part's", () => {
+test("every Swift and Xcode step of check.sh is the Mac part's", () => {
   // A step check-remote.sh's LINUX_STEPS names goes to a Linux host in a
   // split check, where swift isn't.
   const text = fs.readFileSync(path.join(repo, 'check.sh'), 'utf8');
   const linuxSteps = new RegExp(/^LINUX_STEPS='(.*)'$/m.exec(fs.readFileSync(path.join(repo, 'scripts', 'check-remote.sh'), 'utf8'))?.[1] ?? '^$');
-  const swift = [...text.matchAll(/^\s*(?:swift_test_step|step) "([^"]+)" .*\bswift (?:build|test)\b/gm)].map((m) => m[1]);
-  assert.ok(swift.length >= 1, swift.join(', '));
+  const swift = [...text.matchAll(/^\s*(?:swift_test_step|step) "([^"]+)" .*\b(?:swift (?:build|test)|xcodebuild)\b/gm)].map((m) => m[1]);
+  assert.ok(swift.length >= 2, swift.join(', '));
   for (const name of swift) assert.ok(!linuxSteps.test(name), name);
 });

@@ -69,6 +69,9 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$bundle_build</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- Asked the first time a web link's menu lists Chrome's windows
+         (desktop/gpui/src/open_gate.rs, chrome_window_listing). -->
+    <key>NSAppleEventsUsageDescription</key><string>Threadbear lists your Chrome windows so a link can open in the one you pick.</string>
     <!-- threadbear://thread/<id> opens a thread (desktop/gpui/src/deep_links.rs),
          as the Swift app's app/Resources/Info.plist claims it too. -->
     <key>CFBundleURLTypes</key>

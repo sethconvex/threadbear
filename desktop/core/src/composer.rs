@@ -207,41 +207,7 @@ pub fn sent_text(text: &str, first: usize) -> String {
     message_text(text, first)
 }
 
-/// `InlinePictures.markers`: the `[Picture N]` markers in a message that
-/// place one of its `image_count` pictures, in the order they come, the
-/// first naming each, as the runner reads them; one naming no picture, or one
-/// already placed, is words. Byte ranges, with the picture's index.
-pub fn picture_markers(text: &str, image_count: usize) -> Vec<(std::ops::Range<usize>, usize)> {
-    const OPEN: &str = "[Picture ";
-    let mut found = Vec::new();
-    if image_count == 0 || !text.contains(OPEN) {
-        return found;
-    }
-    let mut placed = std::collections::HashSet::new();
-    let mut at = 0;
-    while let Some(i) = text[at..].find(OPEN) {
-        let start = at + i;
-        let digits_at = start + OPEN.len();
-        let digits = text[digits_at..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-        let end = digits_at + digits;
-        if (1..=3).contains(&digits) && text[end..].starts_with(']') {
-            let index = text[digits_at..end]
-                .parse::<usize>()
-                .unwrap_or(0)
-                .wrapping_sub(1);
-            if index < image_count && placed.insert(index) {
-                found.push((start..end + 1, index));
-            }
-            at = end + 1;
-        } else {
-            at = digits_at;
-        }
-    }
-    found
-}
+pub use crate::chips::picture_markers;
 
 /// `InlinePictures.draft`: a message's words and pictures back in the box, to
 /// edit it. Each picture a marker placed goes back as a mark where its marker

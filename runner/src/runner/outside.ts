@@ -55,10 +55,10 @@ const MODE_WORDS: Record<PermissionMode, string> = { full: 'Full access', auto: 
 
 // For the front of its agent's next message after Mike switches the thread's
 // access (Runner.update, modeNews): lifted to Full after an email, its agent
-// still said the sandbox blocked it until he wrote "you are now full access"
-// (10 Dec 2026).
+// still said it was blocked until he wrote "you are now full access" (10
+// Dec 2026).
 export function modeNewsLine(mode: PermissionMode): string {
-  const more = mode === 'full' ? ' Nothing asks first and the sandbox comes off, so something it blocked or refused before may work now.' : '';
+  const more = mode === 'full' ? ' Nothing asks first now, so something blocked or refused before may work now.' : '';
   return `[Threadbear note: the user switched this thread to ${MODE_WORDS[mode] ?? mode} since your last message.${more}]`;
 }
 
@@ -94,7 +94,6 @@ export const outsidePart = {
     const what = first ? `A message (${first})` : 'A message';
     const then = msg.outside ? 'Its agent reads it with your next message.' : 'Send a message here to carry on.';
     this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`);
-    if (msg.helperRunId) this.coordinators?.helperUpdateWithheld(rec.id, msg.helperRunId);
     // The runner's network carry-on: no turn runs for it (net-wait.ts).
     this.netWait(st, { kind: 'withheld', turnId: msg.turnId });
     if (msg.seq !== undefined) rec.withheldSeqs = [...new Set([...(rec.withheldSeqs ?? []), msg.seq])];
@@ -270,9 +269,8 @@ export const outsidePart = {
       try {
         this.update({ threadId: rec.id, permissionMode: 'full', liftOutsideSince: rec.outsideAt || rec.outside.since || '' }, { liftNote: OUTSIDE_LIFTED_BY_SETTING });
       } catch (e) {
-        // A helper on its coordinator's words (checkRaiseOverCeiling) can't
-        // go to Full mid-task: held till Mike writes there, or the runner
-        // next starts.
+        // A raise checkRaiseOverCeiling refuses: held till Mike writes
+        // there, or the runner next starts.
         this.log.warn('kept a hold the setting would drop', { threadId: rec.id, error: String(e) });
         return;
       }

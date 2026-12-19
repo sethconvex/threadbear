@@ -68,7 +68,7 @@ desktop app confirms first via an alert dialog before sending it):
   for the call till its result comes (`holdPasses`), and on a thread whose
   own pick is Full the tool's own card for the same call ("Raising access",
   threadbear-mcp.ts), which only the hold made it ask, goes through on it
-  with a note saying what it allowed (`takeHoldPass`), used up once. Passes end with the turn, the hold's lift, or a new hold, and come only from an Allow on the Mac (the tool's card is Mac-only). A pass never stands in for a card that shows what the hold's card couldn't (`holdPassable`): one with a shell check to run as Mike (added, or carried to a new folder), a project's brief (`update_project` with a review, a coordinator hand-off, `join_project`), or `move_thread`. Those still ask. On a
+  with a note saying what it allowed (`takeHoldPass`), used up once. Passes end with the turn, the hold's lift, or a new hold, and come only from an Allow on the Mac (the tool's card is Mac-only). A pass never stands in for a card that shows what the hold's card couldn't (`holdPassable`): one with a shell check to run as Mike (added, or carried to a new folder), a project's brief (`update_project` with a review, `join_project`), or `move_thread`. Those still ask. On a
   thread he keeps below Full that card still asks, as it asks for more than
   his own pick (the nightly retro, 11 Dec 2026: every held schedule change
   asked twice). Ones that read, or
@@ -110,14 +110,13 @@ desktop app confirms first via an alert dialog before sending it):
   starts the thread free, as before), and its `send_message`, `tb send`,
   `move_thread`'s `then`, reports to the thread that started it, last reply
   to a thread waiting on it (`waitFor`, a review), a topic wake sent to read
-  it, a coordinator's briefs to its helpers and the reports of its helpers
-  and the threads it started, and the replies of a thread it started on
+  it, and the replies of a thread it started on
   another runner (or one an email reaches there since: a reply from a turn
   held back there, by that runner's mirrored notes, `holdOfNote`, read on
   from the last one seen, and held back while unread, or after rows the
   backend let go since the last one read, until Mike's next message there) hold back the
   thread they reach (`outside` on the message,
-  kept with a held report, a finished wait, a coordinator's report and a
+  kept with a held report, a finished wait and a
   far-runner watch). Any message signed with a held-back thread's line
   (`[Sent by the agent in the thread "…" (id8)]`) holds back the thread it
   reaches, whichever way it came. A schedule or reply button a held-back
@@ -162,8 +161,7 @@ now with a note (`OUTSIDE_LIFTED_BY_SETTING`, `dropOutsideHolds`, also run as
 the runner starts, for a hand edit to runner.json, and as it adopts a thread
 held on another runner). A thread whose own pick is Full goes as Mike's Full
 pick would (`Runner.update` with `liftNote`): the cards only the hold asked
-are allowed and its agent hears it's on Full (`modeNews`); a helper that
-can't go past its coordinator's ceiling stays held till Mike writes. Below
+are allowed and its agent hears it's on Full (`modeNews`). Below
 Full, the hold changed nothing it may do, so it goes as his message would
 lift it, with its cards left for him. Threads that start on
 Auto by their own rule (the twice-daily list, one acting on a standing
@@ -172,10 +170,12 @@ decision) still do.
 It's Mike's alone: `settings.update` with `outsideHold` from any thread's
 key, Full access included, is refused `notAllowed`
 (`OUTSIDE_HOLD_SETTING_REFUSED`, `rpc-gate.ts`), so neither an agent nor
-words in an email can switch it. A thread below Full, or held, can't write
-runner.json either (the sandbox keeps the runner's home read-only, and a
-runner.json that's a link the runner replaces with a plain copy as it
-reads it, below), nor the scripts the email watcher runs (below); one on
+words in an email can switch it. A thread below Full, or held, may not write
+runner.json either (its edit tools are refused the data folder, Auto's
+classifier is told it's off limits, and a runner.json that's a link the
+runner replaces with a plain copy as it reads it, below), nor the scripts
+the email watcher runs (below), though a program its shell runs can
+(SECURITY.md, the same-user boundary); one on
 Full access could edit the file from its shell, as it could anything of
 Mike's, which the Full pick already trusts it with. It's
 per runner: each runner reads its own runner.json, and nothing syncs it.
@@ -243,19 +243,17 @@ the global rules after Mike approves one, a Full access thread (the
 nightly retro) editing the memory index, or Mike. A thread below Full
 access that edits one is refused, pointed at `propose_rule`.
 
-How it's held (`protectedOutside`): Claude's sandbox denies its shells
-these (`outsideDenies`; read again before each restricted shell call and
-sent to the running CLI when it changed, `refreshOutside`, and the check of
-its effective settings asks for the list as it is now, so a call is refused
-while the CLI hasn't taken it), Claude's Edit, Write, MultiEdit and
+How it's held (`protectedOutside`): Claude's auto mode rules name these
+(`auto-mode-rules.ts`; sent as the session starts, then compared before
+each call below Full access the runner's hook sees and on a switch to
+Auto, and sent to the running CLI when they changed, `refreshRules`: best
+effort, as a failure is logged and tried again with the next call, never
+a reason to refuse one), Claude's Edit, Write, MultiEdit and
 NotebookEdit are refused (`OUTSIDE_REASON`; through a link to a file not
 there yet too, which the data folder's own check now also follows), and
 the other CLIs' writes ask, with no Always allow (`writeRunsAsCode`).
-Tried on a Mac with a real Auto thread (11 Dec 2026): appending to the
-script, making a file beside it, swapping a link on the way and hard
-linking the script were all refused, a file elsewhere was written, and a
-command added to runner.json mid-session was denied on the same CLI's next
-shell call.
+Its shells aren't sandboxed (Mike, 17 Dec 2026), so a script a thread
+runs can still change them: the pins below are what catches that.
 
 ### What the watcher runs, pinned
 
@@ -316,13 +314,6 @@ shared) is judged as a change. Each part of the way is followed link by
 link, a folder of scripts into the folders its links lead to, and whether
 a file can run is part of its fingerprint.
 
-Linux: Claude's sandbox makes a denied folder and every folder above it
-mounts of their own, so renaming one to put another in its place fails
-with EBUSY (tried on the cloud runner with the real CLI, 2.1.346, 11 Dec
-2026: renaming the denied folder, its parent and grandparent, and swapping
-in a link all failed). A path not there when the command starts isn't
-mounted, so that case rests on the pins.
-
 These stay open:
 
 - a command whose script still isn't found (a path made from another
@@ -332,15 +323,13 @@ These stay open:
 - what a script loads from elsewhere: installed packages, a virtual
   environment, `node_modules` above it, a helper it runs by path
   (`~/.config/...`), a program found on PATH at its own run time;
-- Linux: a link's own name isn't denied there (the sandbox binds what a
-  path leads to); a change through one is still a change to the pins;
 - a hard link to a protected file that was there before it was protected,
   written through its other name, and a zsh script's `~/.zshenv`: changes
   the pins see, when they're made in a window;
 - anything made before the protection was there (taken as it is the first
   time), and a change made while no thread below Full access is running
   by something a thread left behind: another server's MCP process, a
-  background process (sandboxed, with the list it started with);
+  background process;
 - a change made through a side route during a Full access thread's call
   that names the same file (a shell command that only reads it counts:
   nothing tells it from one that writes);
@@ -353,8 +342,11 @@ These stay open:
   loads after it started;
 - a script not recognised as one (no code extension and no `#!`, or a
   program with files beside it): its file is protected, its folder isn't;
-- Windows, which has no shell sandbox yet (docs/protocol/connection.md;
-  the file tools are refused there too).
+- any shell below Full access, on every platform: nothing confines it
+  (docs/protocol/connection.md; in Auto, Claude's classifier is told not
+  to write these), so the pins are the only layer for what it or its
+  programs write, and their record in the data folder is plain JSON
+  such a shell could rewrite too (SECURITY.md, the same-user boundary).
 
 ### The hold's states
 

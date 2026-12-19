@@ -6,8 +6,9 @@
 // unasked. Threads below Full access are kept from writing either
 // (secrets-guard.ts, mailScriptProtection and mailDecisionProtection), but a
 // path guard has side routes: another server's MCP tool that writes files,
-// a command shape it can't read, a hard link made before, Linux's sandbox
-// binding paths. So the runner also keeps a fingerprint of each file they
+// a command shape it can't read, a hard link made before, and any shell
+// command, which nothing confines below Full access (Mike, 17 Dec 2026;
+// in Auto, Claude's classifier is told not to). So the runner also keeps a fingerprint of each file they
 // name (a script's whole folder, the decisions' text) in its data folder,
 // and takes a change only when it can tell it wasn't such a thread's:
 //

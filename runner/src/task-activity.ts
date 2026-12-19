@@ -11,6 +11,10 @@ export type TaskActivity = {
   by: ProjectTask['by'];
   createdAt: string;
   threadId?: string;
+  // Which agent made it (`by: 'agent'` only): its provider and the model
+  // its turn was running, so the timeline can say "Opus 5.5" not "Agent".
+  provider?: string;
+  model?: string;
 };
 
 export type ActivityQuery = { taskId?: string; threadId?: string; before?: string };
@@ -48,9 +52,11 @@ function listTaskChanges(t: ProjectTask, before?: ProjectTask): string[] {
   return changes;
 }
 
-export function createActivity(t: ProjectTask, before: ProjectTask | undefined, edit: Pick<TaskEdit, 'by' | 'addThread' | 'comment'>): TaskActivity[] {
+export function createActivity(t: ProjectTask, before: ProjectTask | undefined, edit: Pick<TaskEdit, 'by' | 'addThread' | 'comment' | 'agent'>): TaskActivity[] {
   const threadId = edit.addThread;
-  const base = { taskId: t.id, createdAt: t.updatedAt, by: edit.by ?? 'you', ...(threadId ? { threadId } : {}) };
+  const by = edit.by ?? 'you';
+  const agent = by === 'agent' && edit.agent?.provider ? { provider: edit.agent.provider.slice(0, 40), ...(edit.agent.model ? { model: edit.agent.model.slice(0, 100) } : {}) } : {};
+  const base = { taskId: t.id, createdAt: t.updatedAt, by, ...(threadId ? { threadId } : {}), ...agent };
   const result: TaskActivity[] = [];
   const changes = listTaskChanges(t, before);
   if (changes.length) result.push({ ...base, id: randomUUID(), kind: before ? 'updated' : 'created', body: changes.join(' · ').slice(0, 2000) });

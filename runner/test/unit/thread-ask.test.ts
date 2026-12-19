@@ -61,9 +61,8 @@ test('ask: every thread that is not archived is a candidate, latest first, and n
   const wasSecret = thread('open', { wasPrivate: true });
   const movedOut = thread('open', { moved: { fromCwd: '/clients/acme' } });
   const sample = thread('open', { sample: true });
-  const helper = thread('running', { coordinatorHelperFor: 'p1' });
   const isPrivate = (cwd: string) => cwd.startsWith('/clients/acme');
-  assert.deepEqual(ids(askCandidates([running, secret, asleep, wasSecret, open, movedOut, sample, helper], 'anything', isPrivate)), ids([open, running, asleep]));
+  assert.deepEqual(ids(askCandidates([running, secret, asleep, wasSecret, open, movedOut, sample], 'anything', isPrivate)), ids([open, running, asleep]));
 });
 
 test('ask: of the archived, the 50 latest are candidates, then the 100 others sharing most words with the text', () => {

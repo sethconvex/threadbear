@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use threadbear_core::inbox::{self, ThreadSummary};
 use threadbear_core::login_share::{self as share, Share};
+use threadbear_core::memory_access::{self as memory, Access};
 use threadbear_core::remote::{self, RunnerInfo};
 use threadbear_core::remote_tokens::{self as tokens, Step};
 use threadbear_core::runners::{self as rules, MachineStats, State};
@@ -79,6 +80,19 @@ pub(crate) struct RunnersPanelState {
     /// A click on its way, and which way: the switch shows it at once and
     /// takes no more clicks until it lands.
     pub(crate) share_going: HashMap<String, bool>,
+    /// Get this Mac's memory (memory_access.rs): each runner's switch as
+    /// this Mac's runner last said, by runner id. A runner not in it (this
+    /// one, a box, one with no key of its own) has no switch.
+    pub(crate) memory_access: HashMap<String, Access>,
+    /// This Mac's runner has memory switches to show (it answered, and
+    /// isn't blocked): until then there are none.
+    pub(crate) memory_known: bool,
+    /// A click on its way, and which way: shown at once, taking no more
+    /// clicks until it lands, and rolled back if refused.
+    pub(crate) memory_going: HashMap<String, bool>,
+    /// Bumped by each click and again as it lands, so a list asked for
+    /// before either isn't drawn over the click's own answer.
+    pub(crate) memory_clicks: u64,
     /// Share its screen (experiment runnerScreens): a click on its way, and
     /// which way, by runner id. Shown at once, rolled back if refused.
     pub(crate) screen_going: HashMap<String, bool>,
@@ -287,6 +301,7 @@ impl Threadbear {
             .collect();
         if !ids.is_empty() {
             self.load_login_shares(cx);
+            self.load_memory_access(cx);
         }
         for id in ids {
             self.load_remote_logins(id, cx);
@@ -354,6 +369,81 @@ impl Threadbear {
                         t.load_remote_logins(runner.clone(), cx);
                     }
                     Err(e) => t.show_error(e.message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `runners.memoryAccess`: each other runner's Get this Mac's memory. A
+    /// runner older than it, or one with no switches to show, shows none.
+    pub(crate) fn load_memory_access(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let clicks = self.runners_panel.memory_clicks;
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "runners.memoryAccess", json!({})).await;
+            this.update(cx, |t, cx| {
+                // Asked before a click that has since been made or landed:
+                // what it says may be from before, and the click's own
+                // answer is the newer word.
+                if t.runners_panel.memory_clicks != clicks {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        let got = memory::decode(&v);
+                        t.runners_panel.memory_known = got.blocked.is_none();
+                        t.runners_panel.memory_access = got.rows.into_iter().collect();
+                    }
+                    Err(e) if e.code == -32601 => t.runners_panel.memory_known = false,
+                    Err(_) => return,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The switch: shown flipped at once, and nothing more taken until this
+    /// Mac's runner says the backend has it. Refused, it flips back and says
+    /// why.
+    pub(crate) fn set_memory_access(&mut self, runner: String, on: bool, cx: &mut Context<Self>) {
+        if self.runners_panel.memory_going.contains_key(&runner) {
+            return;
+        }
+        self.runners_panel.memory_going.insert(runner.clone(), on);
+        self.runners_panel.memory_clicks += 1;
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(
+                client,
+                "runners.setMemoryAccess",
+                json!({ "runnerId": runner, "on": on }),
+            )
+            .await;
+            this.update(cx, |t, cx| {
+                t.runners_panel.memory_going.remove(&runner);
+                t.runners_panel.memory_clicks += 1;
+                match res {
+                    Ok(v) => {
+                        // Its own word for it, else what was asked for.
+                        let access = memory::decode_row(&v)
+                            .filter(|(id, _)| *id == runner)
+                            .map_or(Access::of(on), |(_, access)| access);
+                        t.runners_panel.memory_access.insert(runner.clone(), access);
+                    }
+                    Err(e) => {
+                        t.show_error(e.message, cx);
+                        // Refused, so what's drawn may be out of date (a
+                        // runner whose key has since been revoked has no
+                        // switch any more), and a list asked for meanwhile
+                        // was just set aside: ask again.
+                        t.load_memory_access(cx);
+                    }
                 }
                 cx.notify();
             })
@@ -517,6 +607,7 @@ impl Threadbear {
                 .any(|r| r.id == id && !r.is_self)
             {
                 self.load_login_shares(cx);
+                self.load_memory_access(cx);
                 self.load_remote_logins(id.to_owned(), cx);
             }
         }
@@ -722,6 +813,9 @@ impl Threadbear {
                 column = column.child(self.render_runner_screen(r, cx));
             }
             if !r.is_self {
+                if let Some(access) = self.memory_access_of(r) {
+                    column = column.child(self.render_memory_access(r, access, cx));
+                }
                 column = column.child(self.render_runner_logins(r, now, cx));
             }
         }
@@ -1021,6 +1115,134 @@ impl Threadbear {
             ));
         }
         section.into_any_element()
+    }
+
+    /// A runner's memory switch as this Mac's runner last said, or None when
+    /// it has no switch: this Mac's runner has none to show, or lists none
+    /// for it.
+    fn memory_access_of(&self, r: &RunnerInfo) -> Option<Access> {
+        if !self.runners_panel.memory_known {
+            return None;
+        }
+        self.runners_panel.memory_access.get(&r.id).copied()
+    }
+
+    /// Memory: Get this Mac's memory, a spinner while a click is on its way,
+    /// then what that runner gets, and Remove its copy for one never chosen.
+    fn render_memory_access(
+        &self,
+        r: &RunnerInfo,
+        access: Access,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (fg, tertiary) = (style::label_text(cx), style::tertiary_label(cx));
+        let going = self.runners_panel.memory_going.get(&r.id).copied();
+        let on = memory::shown_on(access, going);
+        let busy = going.is_some();
+        let removing = memory::removing(access, going);
+        let tip = memory::tip(&r.name);
+        let runner = r.id.clone();
+        let switch = div()
+            .id(SharedString::from(format!("runner-memory-{}", r.id)))
+            .test_support()
+            .a11y_role(Role::GenericContainer)
+            .aria_label(tip.clone())
+            .tip(tip)
+            .child(
+                MacSwitch::new(
+                    SharedString::from(format!("runner-memory-switch-{}", r.id)),
+                    on,
+                )
+                .disabled(busy)
+                .on_change({
+                    let me = cx.entity().downgrade();
+                    move |next, _, cx| {
+                        let runner = runner.clone();
+                        me.update(cx, |t, cx| t.set_memory_access(runner, next, cx))
+                            .ok();
+                    }
+                }),
+            )
+            .a11y_disabled(busy);
+        let mut head = h_flex().gap(px(8.)).items_center().child(
+            text_line(memory::SWITCH, 11., fg)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        );
+        // Remove its copy shows its own spinner.
+        if busy && !removing {
+            head = head.child(
+                div().flex_none().size(px(11.)).child(
+                    Spinner::new()
+                        .icon(gpui_kit::assets::IconName::LoaderCircle)
+                        .color(tertiary)
+                        .with_size(px(11.)),
+                ),
+            );
+        }
+        head = head.child(switch);
+        let mut section = v_flex()
+            .pt(px(8.))
+            .gap(px(6.))
+            .child(small_heading(memory::HEADING, cx))
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(head)
+                    .child(text_line(memory::line(access, going), 10.5, tertiary).line_clamp(3)),
+            );
+        if memory::offers_remove(access, going) {
+            let runner = r.id.clone();
+            section = section.child(button_row(
+                vec![push_button(
+                    SharedString::from(format!("runner-memory-remove-{}", r.id)),
+                    memory::REMOVE,
+                    memory::remove_tip(&r.name),
+                    true,
+                    removing,
+                    cx,
+                    move |t, _, cx| t.set_memory_access(runner.clone(), false, cx),
+                )],
+                false,
+                cx,
+            ));
+        }
+        section.into_any_element()
+    }
+
+    /// The Memory section's lines for the dump: the switch, its line, then
+    /// Remove its copy where it's offered.
+    fn memory_access_lines(&self, r: &RunnerInfo) -> Vec<String> {
+        let Some(access) = self.memory_access_of(r) else {
+            return Vec::new();
+        };
+        let going = self.runners_panel.memory_going.get(&r.id).copied();
+        let mut lines = vec![
+            format!(
+                "{}: {}{}",
+                memory::SWITCH,
+                if memory::shown_on(access, going) {
+                    "on"
+                } else {
+                    "off"
+                },
+                if going.is_some() { " (busy)" } else { "" }
+            ),
+            format!("  {}", memory::line(access, going)),
+        ];
+        if memory::offers_remove(access, going) {
+            lines.push(format!(
+                "  {}{}",
+                memory::REMOVE,
+                if memory::removing(access, going) {
+                    " (busy)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        lines
     }
 
     /// The Screen section's lines for the dump.
@@ -1522,6 +1744,11 @@ impl Threadbear {
                         .map(|l| format!("  {l}")),
                 );
                 if !r.is_self {
+                    lines.extend(
+                        self.memory_access_lines(&r)
+                            .into_iter()
+                            .map(|l| format!("  {l}")),
+                    );
                     lines.extend(
                         self.runner_login_lines(&r, now)
                             .into_iter()

@@ -106,11 +106,10 @@ impl Composer {
             "codex" => "codex",
             _ => return choices,
         };
-        if app.experiment_on("sendFastOnce")
-            && settings
-                .effective_model()
-                .and_then(|m| threadbear_core::logins::choice_for(&m, settings.choices()))
-                .is_some_and(|m| m.supports_fast_mode)
+        if settings
+            .effective_model()
+            .and_then(|m| threadbear_core::logins::choice_for(&m, settings.choices()))
+            .is_some_and(|m| m.supports_fast_mode)
         {
             choices.push(SendOnce::Fast(provider));
         }
@@ -215,8 +214,8 @@ impl Composer {
                 div()
                     .id("composer-send-later")
                     .absolute()
-                    .right(px(-9.))
-                    .bottom(px(-9.))
+                    .right(px(-7.))
+                    .bottom(px(-7.))
                     .occlude()
                     .flex_none()
                     .test_support()

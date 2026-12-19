@@ -8,6 +8,8 @@
  * @module
  */
 
+import type * as archive from "../archive.js";
+import type * as archiveFiles from "../archiveFiles.js";
 import type * as artifactAccessRequestMachine from "../artifactAccessRequestMachine.js";
 import type * as artifactAccessRequestStates from "../artifactAccessRequestStates.js";
 import type * as artifactCard from "../artifactCard.js";
@@ -26,9 +28,12 @@ import type * as boxTokenGrantStates from "../boxTokenGrantStates.js";
 import type * as boxes from "../boxes.js";
 import type * as clearMachine from "../clearMachine.js";
 import type * as clearStates from "../clearStates.js";
+import type * as cloudControl from "../cloudControl.js";
+import type * as cloudRunner from "../cloudRunner.js";
 import type * as cloudTokenMachine from "../cloudTokenMachine.js";
 import type * as cloudTokenStates from "../cloudTokenStates.js";
 import type * as commandMachine from "../commandMachine.js";
+import type * as commandSender from "../commandSender.js";
 import type * as commandStates from "../commandStates.js";
 import type * as crons from "../crons.js";
 import type * as devices from "../devices.js";
@@ -84,6 +89,8 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  archive: typeof archive;
+  archiveFiles: typeof archiveFiles;
   artifactAccessRequestMachine: typeof artifactAccessRequestMachine;
   artifactAccessRequestStates: typeof artifactAccessRequestStates;
   artifactCard: typeof artifactCard;
@@ -102,9 +109,12 @@ declare const fullApi: ApiFromModules<{
   boxes: typeof boxes;
   clearMachine: typeof clearMachine;
   clearStates: typeof clearStates;
+  cloudControl: typeof cloudControl;
+  cloudRunner: typeof cloudRunner;
   cloudTokenMachine: typeof cloudTokenMachine;
   cloudTokenStates: typeof cloudTokenStates;
   commandMachine: typeof commandMachine;
+  commandSender: typeof commandSender;
   commandStates: typeof commandStates;
   crons: typeof crons;
   devices: typeof devices;

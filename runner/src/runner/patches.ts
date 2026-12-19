@@ -504,6 +504,9 @@ export const patchesPart = {
       // the email watcher's scripts, which run by themselves as a
       // schedule's check does (secrets-guard.ts, protectedOutside).
       if (inProtectedOutside(file, this.cfg.home, cwd)) return true;
+      // ask_secret's answers beside the data folder: an answer's .askpass
+      // helper is a script sudo, ssh and git run (config.ts paths.answers).
+      if (isInside(real, offDataVolume(canonicalPath(paths.answers(this.cfg.home))).toLowerCase())) return true;
       // An added agent plugin's folder: its skills are instructions later
       // sessions follow and its servers run, once the owner trusts the
       // folder as it is (Daybreak 249).

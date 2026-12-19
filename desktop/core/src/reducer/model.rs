@@ -1042,6 +1042,7 @@ impl TranscriptModel {
                     && turn_id
                         .as_ref()
                         .is_some_and(|t| !self.started_turns.contains(t));
+                let mut drawn_gap: Option<(usize, String)> = None;
                 if let Some(turn) = &turn_id {
                     if message.is_from_runner() {
                         self.runner_turns
@@ -1068,14 +1069,33 @@ impl TranscriptModel {
                         }
                     } else {
                         self.messaged_turns.insert(turn.clone());
+                        // The relay started it first, so a divider for a
+                        // turn nobody's message started is already drawn
+                        // just above: his message takes its place (nightly
+                        // parity run, 19 Dec).
+                        let gap_id = format!("gap:{turn}");
+                        let last = self.items.len().checked_sub(1);
+                        drawn_gap = self
+                            .item_index
+                            .get(&gap_id)
+                            .copied()
+                            .filter(|&k| Some(k) == last)
+                            .map(|k| (k, gap_id));
                     }
                 }
-                self.append(Row::new(
-                    &format!("u:{seq}"),
-                    seq,
-                    turn_id,
-                    RowContent::User(message),
-                ));
+                let id = format!("u:{seq}");
+                let mut row = Row::new(&id, seq, turn_id, RowContent::User(message));
+                // The time a folded schedule's message shows on its pill.
+                row.at = (!event.ts.is_empty()).then(|| event.ts.clone());
+                if let Some((k, gap_id)) = drawn_gap {
+                    row.version = next_row_version();
+                    self.items[k] = row;
+                    self.item_index.remove(&gap_id);
+                    self.item_index.insert(id, k);
+                    self.mark_inserted(k);
+                } else {
+                    self.append(row);
+                }
             }
 
             EventPayload::ThreadRewound(rewind) => {
@@ -1842,12 +1862,14 @@ impl TranscriptModel {
                 if text.starts_with("Woke up") {
                     self.woke_note_since_turn = true;
                 }
-                self.append(Row::new(
+                let mut row = Row::new(
                     &format!("n:{seq}"),
                     seq,
                     turn_id,
                     RowContent::Note(text.clone()),
-                ));
+                );
+                row.at = (!event.ts.is_empty()).then(|| event.ts.clone());
+                self.append(row);
             }
 
             EventPayload::Error(message) => {

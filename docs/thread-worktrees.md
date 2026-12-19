@@ -184,16 +184,15 @@ keep their usual ten-minute limit.
 
 ### Landing from below Full access
 
-Threads below Full access (Claude's Ask, Auto and Plan modes run shells
-inside an OS sandbox; Codex's run in a read-only sandbox) cannot run a
-repo's landing check inside the sandbox (macOS Seatbelt forbids nested
-`sandbox-exec`, blocks `ps` and breaks `ditto --hfsCompression`), and must
-not silently trigger unsandboxed checks in the runner without the user's
-say-so. When `tb land` runs from such a thread in its own worktree, it calls
+Threads below Full access must not move main, or run a repo's landing
+check in the runner, without the user's say-so, and a shell in a sandbox
+(Codex's read-only one, or one the user turned on in Claude's own settings)
+cannot run the check anyway (macOS Seatbelt forbids nested `sandbox-exec`,
+blocks `ps` and breaks `ditto --hfsCompression`). When `tb land` runs from such a thread in its own worktree, it calls
 `threads.land` with the exact commit SHA, and the runner does a read-only
 preflight (clean tree, trailers, conflict preview with `git merge-tree`, no
 `.threadbear/` patch changes), whose refusals `tb land` prints. The
-preflight can't run in the sandbox: git's private copies go in
+preflight can't run in a sandbox: git's private copies go in
 `<home>/runner/git-snapshots`, which threads can't write. Run `tb land` in
 the foreground there so the turn stays open while the approval card waits.
 The runner puts up a human-only Mac approval card (`noReview: true`) naming
@@ -203,23 +202,23 @@ setup script itself) and any `--allow-format` changes; branches that modify
 `.threadbear/` patch files are refused with a prompt to review and click
 Land or switch to Full access. Once the user allows it, the runner
 re-verifies that `HEAD` still equals that commit with a clean tree and runs
-`tb land --expect-commit <sha> --expect-base <mainSha>` outside the sandbox
+`tb land --expect-commit <sha> --expect-base <mainSha>` as the runner
 (alone, without stacking other queued landings, rebasing and running the
 check on the branch's tree inside a fresh fsck-verified standalone clone
-under `<home>/runner/land-check/` that the agent's sandbox cannot write and
+under `<home>/runner/land-check/` that the agent's edit tools cannot write and
 that is removed when the run ends).
 
 The approval holds if main moves before the landing's turn comes, as long as
 it moved through a landing (`landed-main.json` vouches for it), still has the
 approved main in its history, and none of the new commits touch
 `.threadbear/` or the check and setup scripts. Otherwise `tb land` says which
-of those it was and needs a new approval. A sandboxed thread can write the
+of those it was and needs a new approval. A thread below Full access can write the
 shared `.git`, so without the first rule it could put its own code on main
-after the yes and have the check run it outside the sandbox.
+after the yes and have the runner's check run it.
 
-If a thread just switched to Full access mid-turn (whose Claude
-sandbox only opens on the next turn) or runs `tb land` inside a macOS
-sandbox without a runner, `tb land` fails fast instead of wasting time on
+If a Codex thread just switched to Full access mid-turn (whose sandbox
+only opens on the next turn) or `tb land` runs inside a macOS sandbox
+without a runner, `tb land` fails fast instead of wasting time on
 sandbox-only test failures. In an agent tool with its own shorter command
 limit, run `tb land` in the background with a 2-hour timeout (7200000 ms)
 and collect its result. On 28 Nov 2026 Gemini on OpenCode gave it 30
@@ -242,6 +241,11 @@ and everything under it, doesn't reach it. On 18 Nov a landing waited
 1 h 55 min, took the lock and started the group check for nine branches,
 and a few minutes in the agent's two-hour limit killed it, losing the
 check for all nine.
+
+That only holds once the landing has the lock: a thread waiting on its own
+`tb land` ends its turn without snooze (snoozing or archiving stops the
+`tb land`, and one still in the line leaves it), and gets a turn when it
+ends.
 
 - Stopped (SIGTERM, SIGINT, SIGHUP) before the landing holds the lock,
   the `tb land` passes the signal on, and the landing leaves the line and

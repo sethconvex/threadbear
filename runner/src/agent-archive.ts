@@ -187,6 +187,17 @@ export function archiveMcpServer(dir = archiveDir()): { command: string; args: s
   return fs.existsSync(cli) && fs.existsSync(node) ? { command: node, args: [cli, 'mcp'] } : undefined;
 }
 
+// Agent Archive's tools that only search and read past threads. Exact
+// names, not a prefix: a server called "agent-archive__x" must not ride on
+// it. An ACP agent's request names them agent-archive__<tool>
+// (AcpAgent.mcpToolName), which the ACP adapter also checks every frame of
+// the call agrees on, and only where it gave the session the archive itself.
+const ARCHIVE_READ_TOOLS = new Set(['get_archive_context', 'search_archive', 'list_recent_threads', 'list_user_messages', 'read_archive_thread', 'find_computer_history', 'read_computer_history_summary']);
+export function archiveReadTool(serverAndTool: string): boolean {
+  const prefix = `${ARCHIVE_MCP_NAME}__`;
+  return serverAndTool.startsWith(prefix) && ARCHIVE_READ_TOOLS.has(serverAndTool.slice(prefix.length));
+}
+
 // Bruce's archive server, whose deployer keeps Bruce's sync on main.
 function serverDir(platform: NodeJS.Platform = process.platform, home = os.homedir()): string | undefined {
   return platform === 'darwin' ? path.join(home, 'Library', 'Application Support', 'Agent Archive Server') : undefined;

@@ -1775,6 +1775,8 @@ test('a refused Codex login marks signedOut, moves its pool thread to another lo
   s2.result('failed', undefined, '401 Unauthorized', { errorKind: 'auth' });
   await tick();
   assert.deepEqual(h.signInLog, [`refused ${first}`, `refused ${second}`]);
+  const notices = h.events(thread.id).filter((e) => e.type === 'error').map((e) => e.loginNotice);
+  assert.deepEqual(notices, [first, second].map((id) => `Login unavailable on this runner. Sign in to Codex there to use ${id} again.`));
   assert.equal(h.codex.last, s2, 'no bounce loop when all logins are signed out');
   assert.equal(h.runner.get(thread.id).accountId, second);
   assert.equal(h.runner.get(thread.id).status, 'error');
@@ -2440,6 +2442,52 @@ test('unhinted new threads prefer a main provider while explicit backup provider
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x', provider: 'claude' })?.accountId, 'claude-main');
   h.setUsage('codex-main', room(0, 30, true));
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x' })?.accountId, 'claude-main');
+});
+
+test('a hidden Codex login needs to be shown again, not another sign-in', () => {
+  const h = poolHarness({ accounts: [] });
+  h.cfg.hiddenLogins = ['codex-main'];
+  h.runner.ownName = 'Cloud';
+  assert.throws(() => h.runner.create({ text: 'start', accountId: 'codex-main' }), /Login unavailable on Cloud. .*codex-main.*hidden/);
+});
+
+test('refused Codex credentials give remote readers safe guidance without the provider error', async () => {
+  const h = poolHarness();
+  h.runner.ownName = 'Cloud';
+  const { thread } = h.runner.create({ text: 'turn', accountId: 'codex-main' });
+  h.codex.last.init();
+  h.codex.last.result('failed', undefined, 'refresh token expired, private detail', { errorKind: 'auth' });
+  await tick();
+  const error = h.events(thread.id).find((e) => e.type === 'error');
+  assert.equal(error.loginNotice, 'Login unavailable on Cloud. Sign in to Codex there, then send your message again.');
+  assert.deepEqual(h.signInLog, ['refused codex-main']);
+});
+
+test('a missing Codex login names the runner and lets the same thread retry after sign-in', async () => {
+  const h = poolHarness();
+  h.runner.ownName = 'Cloud';
+  const { thread } = h.runner.create({ text: 'first', accountId: 'codex-main' });
+  h.codex.last.init();
+  h.codex.last.result();
+  const accounts = h.fake.base;
+  h.fake.base = accounts.filter((a) => a.id !== 'codex-main');
+  h.runner.rescanAccounts();
+  await tick();
+  h.runner.send(thread.id, 'second', [], { origin: 'phone' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).status, 'error');
+  const errors = h.events(thread.id).filter((e) => e.type === 'error');
+  assert.deepEqual(errors.map((e) => e.message), ['Login unavailable on Cloud. Sign in to Codex there, then send your message again.']);
+  assert.equal(errors[0].loginNotice, errors[0].message);
+  assert.equal(h.codex.sessions.length, 1);
+  h.fake.base = accounts;
+  h.runner.rescanAccounts();
+  h.runner.send(thread.id, 'retry');
+  await tick();
+  assert.equal(h.codex.sessions.length, 2);
+  h.codex.last.init();
+  h.codex.last.result();
+  assert.equal(h.runner.get(thread.id).status, 'idle');
 });
 
 test('a removed login releases its live CLI session and cannot run further turns', async () => {

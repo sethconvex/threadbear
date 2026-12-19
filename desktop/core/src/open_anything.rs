@@ -730,7 +730,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
 /// How well `query` (folded) names `text` (folded): its start, a word's
 /// start, anywhere in it, each of its words somewhere in it, or its letters
 /// in order ("ytcm" for "yt-channel-manager"). None when it doesn't.
-fn match_quality(query: &str, text: &str) -> Option<i32> {
+pub(crate) fn match_quality(query: &str, text: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }

@@ -31,6 +31,16 @@ struct ProjectTasksTests {
         #expect(ProjectTasks.status(t) { _ in .needsYou } == .needsYou)
     }
 
+    @Test func aQuestionOrTaskOnYouIsDoingWhileItsThreadRuns() {
+        let question = PhoneTask(id: "t_aaaaaa1", number: 1, projectId: "p", type: .question, title: "q", threadIds: ["th", "th2"])
+        let mine = PhoneTask(id: "t_aaaaaa2", number: 2, projectId: "p", title: "x", owner: .init(kind: "you"), threadIds: ["th", "th2"])
+        for t in [question, mine] {
+            #expect(ProjectTasks.status(t) { _ in .running } == .doing)
+            #expect(ProjectTasks.status(t) { _ in nil } == .needsYou)
+            #expect(ProjectTasks.status(t) { $0 == "th" ? .running : .needsYou } == .needsYou)
+        }
+    }
+
     @Test func readsTheBackendsRowsAndSkipsOnesItCannot() throws {
         let json = """
         [{"id":"t_aaaaaa1","number":1,"projectId":"p","type":"task","title":"A","state":"todo","threadIds":[],"order":1,"by":"agent","rev":3,"createdAt":"c","updatedAt":"u","owner":{"kind":"person","name":"Sam"}},
@@ -40,5 +50,33 @@ struct ProjectTasksTests {
         #expect(list.map(\.title) == ["A"])
         #expect(list[0].ownerLabel == "Sam")
         #expect(list[0].rev == 3)
+    }
+}
+
+@Suite struct FollowUpTaskTests {
+    @Test func aShortRowIsItsOwnTitle() {
+        #expect(FollowUpTask.title("Install the latest build on my phone.") == "Install the latest build on my phone")
+        #expect(FollowUpTask.title("  Check   the\nlogs ") == "Check the logs")
+    }
+
+    @Test func linksBecomeTheirWords() {
+        let row = "Review [PR #59](https://github.com/o/r/pull/59) and [the thread](thread:abc)"
+        #expect(FollowUpTask.title(row) == "Review PR #59 and the thread")
+        #expect(FollowUpTask.details(row) == "Review PR #59 and the thread")
+    }
+
+    @Test func aLongRowIsCutAtAWordWithNothingHanging() {
+        let row = "Write the popup pages for the release and check every one on a narrow phone, then the wide one and the tablet"
+        let title = FollowUpTask.title(row)
+        #expect(title.utf16.count <= FollowUpTask.titleMax)
+        #expect(row.hasPrefix(title))
+        #expect(title == "Write the popup pages for the release and check every one on a narrow phone")
+        // Details keep the whole row.
+        #expect(FollowUpTask.details(row) == row)
+    }
+
+    @Test func oneHugeWordIsCutShort() {
+        let title = FollowUpTask.title(String(repeating: "a", count: 120))
+        #expect(title.utf16.count == FollowUpTask.titleMax)
     }
 }

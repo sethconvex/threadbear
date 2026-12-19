@@ -7,11 +7,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { peekRunnerJson } from './config.ts';
+import { listLegacyTokenPaths, TOKEN_FILE } from './year-token.ts';
+import { paths, peekRunnerJson } from './config.ts';
 import { canonicalPath } from './code-writes.ts';
 
 const REASON = "The runner's secrets aren't readable from a thread without Full access. tb in this thread already works with its own key.";
 
+// ask_secret's answers (config.ts paths.answers): a command uses one, as the
+// tool says, and no file tool reads, lists or changes them, which would put
+// the value in the conversation or another thread's answer in reach.
+const ANSWERS_REASON = "ask_secret answers are used inside a command (TOKEN=\"$(cat '<file>')\" some-cli), never read, listed or changed with a file tool.";
 const GREP_REASON = "This search's folder holds the runner's secrets, which aren't readable from a thread without Full access. Search a folder further in instead.";
 
 const SHARE_REASON = "A network path (\\\\host\\share) can name this PC's own folders, the runner's secrets among them, so a thread without Full access can't use one with Claude's file tools. If it needs files on a share, ask for Full access.";
@@ -26,9 +31,10 @@ function expand(p: string): string {
 // /Users/me (the data volume, which the folders at / are linked from), and
 // nothing turns one into the other, realpath included. A file tool's path
 // written that way named the secrets, or the data folder, past every check
-// here (Opus's review, 11 Dec 2026; a shell's is held by the sandbox, which
-// goes by the file). Only ever compared, so dropping it from a path that
-// isn't linked at / is harmless.
+// here (Opus's review, 11 Dec 2026). A shell command's text names the data
+// folder's own path inside that one, which denySecrets finds as it is.
+// Only ever compared, so dropping it from a path that isn't linked at / is
+// harmless.
 export function offDataVolume(p: string): string {
   if (process.platform !== 'darwin') return p;
   if (/^\/System\/Volumes\/Data\/?$/i.test(p)) return '/';
@@ -46,6 +52,8 @@ function abs(p: string, cwd?: string): string {
 function resolved(p: string, cwd?: string): string {
   return offDataVolume(resolvedAsIs(p, cwd));
 }
+// The same for other files (auto-mode-rules.ts).
+export const diskPath = (p: string): string => resolved(p);
 function resolvedAsIs(p: string, cwd?: string): string {
   let head = abs(p, cwd);
   const tail: string[] = [];
@@ -121,12 +129,21 @@ function commandSpellings(command: string): string[] {
   return [...new Set([command.replace(/\\(.)/g, '$1').replace(/["']/g, ''), unquoted, escapes, local(escapes)].flatMap((c) => [c, c.replace(/\\/g, '/')]))];
 }
 
+function listProtectedTokenPaths(home: string): string[] {
+  return [...new Set(listLegacyTokenPaths(home).flatMap((file) => [file, resolved(file)]))];
+}
+
 export function protectedRunnerPaths(home: string): { secrets: string[]; tools: string[]; home: string[] } {
   const forms = (name: string) => [...new Set([path.resolve(home, name), resolved(path.join(home, name))])];
   // The copies of repositories' git config untrusted git reads
   // (safe-git.ts snapshotGit) count as secrets too: no thread reads them,
   // whatever a swapped folder got copied in (Daybreak 228 break-it reviews).
-  return { secrets: [...forms('secrets'), ...forms(path.join('runner', 'git-snapshots'))], tools: forms('tools'), home: [...new Set([path.resolve(home), resolved(home)])] };
+  const roots = [...forms('secrets'), ...forms(path.join('runner', 'git-snapshots'))];
+  return {
+    // guardRunnerPaths retains this object while logins can change.
+    get secrets() { return [...roots, ...listProtectedTokenPaths(home)]; },
+    tools: forms('tools'), home: [...new Set([path.resolve(home), resolved(home)])],
+  };
 }
 
 // A shell command's words, as a shell splits them: quotes taken off, and a
@@ -743,9 +760,10 @@ function mailDecisionProtection(home: string, userHome: string = os.homedir()): 
 
 // Everything outside the data folder that a thread below Full access may no
 // more write than the folder itself: where its links lead, what the
-// email watcher runs, and its standing decisions. Claude's sandbox denies its shells these (adapter.ts),
-// its file tools are refused (denySecrets), and the other CLIs' writes ask
-// (writeRunsAsCode). Never throws: what can't be read protects nothing more.
+// email watcher runs, and its standing decisions. Claude's file tools are
+// refused them (denySecrets), auto mode's rules name them
+// (auto-mode-rules.ts), and the other CLIs' writes ask (writeRunsAsCode).
+// Never throws: what can't be read protects nothing more.
 export function protectedOutside(home: string, userHome: string = os.homedir()): Outside {
   try {
     const linked = linkTargets(home, userHome);
@@ -755,17 +773,6 @@ export function protectedOutside(home: string, userHome: string = os.homedir()):
   } catch {
     return { trees: [], links: [] };
   }
-}
-
-// Those as Claude's sandbox takes them, for a shell's denyWrite. On a Mac a
-// link's own path denies swapping the link (the files under the folder it
-// names have other paths). Linux's sandbox binds what a path leads to, so
-// a link's path adds nothing there (renaming a folder above a denied one
-// fails there: the CLI mounts each folder on the way, tried 11 Dec 2026).
-export function outsideDenies(platform: NodeJS.Platform, home: string, userHome: string = os.homedir()): string[] {
-  if (platform === 'win32') return [];
-  const { trees, links } = protectedOutside(home, userHome);
-  return platform === 'darwin' ? [...new Set([...trees, ...links])] : trees;
 }
 
 // Whether `file` (as written, from `cwd`) is one of those, or in one.
@@ -785,145 +792,17 @@ export function inProtectedOutside(file: string, home: string, cwd?: string, use
 
 const OUTSIDE_REASON = "Threadbear runs or reads this file by itself (the email watcher's script or its standing decisions, or where a link in its data folder leads), so it can't be changed from a thread without Full access. To add a rule, use the propose_rule tool if you have it; otherwise ask the user to switch this thread to Full access, or to make the change themselves.";
 
-// Resolves `candidate` one component and one symlink hop at a time in POSIX
-// order (capped at 40 hops), without lexically collapsing `..` across symlinks
-// or missing directories. Refuses any rooted `/proc` or `/dev/fd` prefix along
-// the walk and refuses dangling or unreadable symlinks. Returns the normalized
-// target paths to compare against protected secrets, or undefined to fail closed.
-function inspectAllowReadPath(candidate: string): string[] | undefined {
-  const procLike = (p: string) => /^\/(?:proc|dev\/fd)(?:\/|$)/i.test(p);
-  if (procLike(candidate)) return undefined;
-  let cur = '/';
-  let queue = candidate.split('/').filter(Boolean);
-  let hops = 0;
-  let mustExist = 0;
-  while (queue.length > 0) {
-    const seg = queue.shift()!;
-    const fromLink = mustExist > 0;
-    if (fromLink) mustExist--;
-    if (seg === '.') continue;
-    if (seg === '..') {
-      cur = path.dirname(cur);
-      continue;
-    }
-    cur = path.join(cur, seg);
-    if (procLike(cur)) return undefined;
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(cur);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-        if (fromLink) return undefined;
-        // Remaining segments belong to `candidate` itself (already checked to
-        // have no `.` or `..` segments), so join them onto the non-existent tail.
-        cur = queue.length ? path.join(cur, ...queue) : cur;
-        break;
-      }
-      return undefined;
-    }
-    if (st.isSymbolicLink()) {
-      if (++hops > 40) return undefined;
-      let raw: string;
-      try {
-        raw = fs.readlinkSync(cur);
-      } catch {
-        return undefined;
-      }
-      if (procLike(raw)) return undefined;
-      const rawParts = raw.split('/').filter(Boolean);
-      cur = path.isAbsolute(raw) ? '/' : path.dirname(cur);
-      queue = [...rawParts, ...queue];
-      mustExist = Math.max(rawParts.length, fromLink ? rawParts.length + mustExist : 0);
-    }
-  }
-  const res = resolved(cur);
-  const canon = offDataVolume(canonicalPath(cur));
-  if (procLike(res) || procLike(canon)) return undefined;
-  return [res, canon];
-}
+// The variables every thread is given for the data dir (threadEnv in
+// restart.ts), the old names too, as each shell writes them: bash's $X
+// and ${X}, PowerShell's $env:X, ${env:X} and $($env:X), and cmd's %X%
+// and !X!.
+const GIVEN = ['THREADBEAR_HOME', 'THREADBEAR_RUNNER_HOME', 'THREADBARE_HOME', 'THREADBARE_RUNNER_HOME'].flatMap((v) => [`$${v}`, `\${${v}}`, `$env:${v}`, `\${env:${v}}`, `$($env:${v})`, `%${v}%`, `!${v}!`]);
 
-// Whether a sandbox.filesystem.allowRead entry is a plain path (absolute, or a
-// concrete ~/... sub-path of userHome) provably disjoint from the runner's
-// secrets. Claude's effective settings keep ~/... unexpanded, so ~/.ssh works
-// here while bare ~, ~/, ~user/..., dot segments, wildcards, variable syntax,
-// dangling or /proc symlinks, and paths overlapping secrets (or ~/... widening
-// back to userHome) fail.
-function isSafeAllowReadEntry(entry: unknown, secretDirs: string[], userHome: string, tildeAllowed: boolean): boolean {
-  if (typeof entry !== 'string' || !entry) return false;
-  if (/[\0\r\n]/.test(entry)) return false;
-  if (/^[/\\]{2}/.test(entry) || /[*?[\]{}()!+@$%\\]/.test(entry)) return false;
-  let candidate: string;
-  let fromTilde = false;
-  if (entry.startsWith('~')) {
-    if (!tildeAllowed || !entry.startsWith('~/')) return false;
-    const rest = entry.slice(2);
-    if (!rest || rest.startsWith('/')) return false;
-    const trimmed = rest.replace(/\/+$/, '');
-    if (!trimmed || trimmed.includes('~')) return false;
-    if (trimmed.split('/').some((seg) => seg === '.' || seg === '..')) return false;
-    candidate = path.join(userHome, trimmed);
-    fromTilde = true;
-  } else {
-    if (!path.isAbsolute(entry)) return false;
-    if (entry.split('/').some((seg) => seg === '.' || seg === '..')) return false;
-    candidate = entry;
-  }
-  if (!path.isAbsolute(candidate) || /^[/\\]{2}/.test(candidate)) return false;
-  const targets = inspectAllowReadPath(candidate);
-  if (!targets) return false;
-  if (fromTilde) {
-    const homeReal = resolved(userHome);
-    const homeCanon = offDataVolume(canonicalPath(userHome));
-    for (const t of targets) {
-      if (inside(homeReal, t) || inside(homeCanon, t)) return false;
-    }
-  }
-  for (const s of secretDirs) {
-    const sr = resolved(s);
-    const sc = offDataVolume(canonicalPath(s));
-    for (const t of targets) {
-      if (inside(sr, t) || inside(t, sr) || inside(sc, t) || inside(t, sc)) return false;
-    }
-  }
-  return true;
-}
-
-// The native CLI reports its final merged settings, including user and
-// policy exclusions that an empty flag-layer array cannot erase.
-// `patchDenies`: the patch folders it must deny writing too
-// (code-writes.ts, patchFolderDenies), each as given. `outside`: and what
-// the runner runs or reads outside its folder (outsideDenies).
-export function unsafeSecretsSandbox(settings: unknown, home: string, patchDenies: string[] = [], outside: string[] = [], userHome: string = os.homedir()): string | undefined {
-  const fail = "Claude's effective sandbox cannot protect the runner's secrets. Use Full access for this command, or remove the sandbox exception in Claude settings.";
-  if (!settings || typeof settings !== 'object') return fail;
-  const sandbox = (settings as { sandbox?: Record<string, unknown> }).sandbox;
-  if (!sandbox || sandbox.enabled !== true || sandbox.failIfUnavailable !== true || sandbox.autoAllowBashIfSandboxed !== false || sandbox.allowUnsandboxedCommands !== false || sandbox.allowAppleEvents === true || sandbox.allowNestedUserNamespaces === true || sandbox.enableWeakerNestedSandbox === true) return fail;
-  if (sandbox.excludedCommands !== undefined && (!Array.isArray(sandbox.excludedCommands) || sandbox.excludedCommands.length > 0)) return "Claude's effective settings exclude commands from its sandbox. Restricted shell tools are blocked until those exclusions are removed or this thread uses Full access.";
-  const filesystem = sandbox.filesystem as Record<string, unknown> | undefined;
-  if (!filesystem || filesystem.disabled === true) return fail;
-  const protectedPaths = protectedRunnerPaths(home);
-  const reads = Array.isArray(filesystem.denyRead) ? filesystem.denyRead.filter((p): p is string => typeof p === 'string') : [];
-  const writes = Array.isArray(filesystem.denyWrite) ? filesystem.denyWrite.filter((p): p is string => typeof p === 'string') : [];
-  if (!protectedPaths.secrets.every((p) => reads.some((d) => inside(resolved(p), resolved(d))))) return fail;
-  if (![...protectedPaths.secrets, ...protectedPaths.tools, ...protectedPaths.home].every((p) => writes.some((d) => inside(resolved(p), resolved(d))))) return fail;
-  if (!patchDenies.every((p) => writes.includes(p))) return "Claude's effective sandbox doesn't keep shell commands out of Threadbear's patch folders (.threadbear), so restricted shell tools are blocked. Remove the sandbox exception in Claude settings, or use Full access.";
-  // What the runner runs or reads outside its folder (outsideDenies): each
-  // denied as given, or by a folder above it.
-  // (A link in the list is there by its own name, so it's looked up by the
-  // folder it's in, never through to where it leads.)
-  const named = (p: string) => path.join(resolved(path.dirname(p)), path.basename(p));
-  if (!outside.every((p) => writes.some((d) => d === p || inside(named(p), named(d))))) return "Claude's effective sandbox doesn't keep shell commands out of the files Threadbear runs by itself (the email watcher's scripts), so restricted shell tools are blocked. Remove the sandbox exception in Claude settings, or use Full access.";
-  const env = (settings as { env?: Record<string, unknown> }).env;
-  const envHome = env && typeof env === 'object' ? env.HOME : undefined;
-  const tildeAllowed = envHome === undefined || envHome === userHome;
-  const allowed = Array.isArray(filesystem.allowRead) ? filesystem.allowRead : [];
-  if (allowed.some((p) => !isSafeAllowReadEntry(p, protectedPaths.secrets, userHome, tildeAllowed))) {
-    const hint = tildeAllowed
-      ? "use a plain path like ~/.ssh or an absolute path outside Threadbear's secrets folder, with no wildcards or dot segments"
-      : "use an absolute path outside Threadbear's secrets folder (~/... entries aren't accepted when Claude's env.HOME differs)";
-    return `Claude's effective sandbox.filesystem.allowRead cannot be verified disjoint from the runner's secrets (${hint}), or use Full access.`;
-  }
-  return undefined;
+// The data dir as a path, as written: its own spelling, from the home
+// folder (~, $HOME, ${HOME}), and on Windows as Git Bash writes a drive
+// (/c/Users/...).
+function asPaths(p: string, userHome: string = os.homedir()): string[] {
+  return [p, p.replace(userHome, '~'), p.replace(userHome, '$HOME'), p.replace(userHome, '${HOME}'), ...gitBashForm(p)];
 }
 
 // The reason a call is denied, or undefined if it's fine. `home` is the
@@ -941,7 +820,7 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
       // NFC and lower-casing both turn the Kelvin sign (K, U+212A) into a K,
       // and `runner-tokenK` (which a shell's ${x%K} cuts back to the file's
       // name) lost its word boundary that way (cross-lab review, 11 Nov 2026).
-      if (/\brunner-token\b/i.test(c)) return REASON;
+      if (/\brunner-token\b|claude-year-[a-f0-9]{64}\.json/i.test(c) || slashed(c).includes(TOKEN_FILE)) return REASON;
     }
     // Then the ways a shell writes the same folder: `/./` and `//`, an accent
     // as one character or two, and in any letters (see `same`). Checked as
@@ -958,19 +837,11 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
       .flatMap((c) => [c, c.replace(/\$\{(\w+)(?!\w)[^}\n]{0,300}\}/g, '${$1}')])
       .flatMap((c) => [tidy(c).toLowerCase(), fold(tidy(c))])
       .filter((c, i, all) => all.indexOf(c) === i);
-    const home2 = os.homedir();
-    // The variables every thread is given for the data dir (threadEnv in
-    // restart.ts), the old names too, as each shell writes them: bash's $X
-    // and ${X}, PowerShell's $env:X, ${env:X} and $($env:X), and cmd's %X%
-    // and !X!.
-    const given = ['THREADBEAR_HOME', 'THREADBEAR_RUNNER_HOME', 'THREADBARE_HOME', 'THREADBARE_RUNNER_HOME'].flatMap((v) => [`$${v}`, `\${${v}}`, `$env:${v}`, `\${env:${v}}`, `$($env:${v})`, `%${v}%`, `!${v}!`]);
-    // The data dir as a path, as written: its own spelling, from the home
-    // folder (~, $HOME, ${HOME}), and on Windows as Git Bash writes a drive
-    // (/c/Users/...).
-    const asPaths = (p: string) => [p, p.replace(home2, '~'), p.replace(home2, '$HOME'), p.replace(home2, '${HOME}'), ...gitBashForm(p)];
     const forms = [
       ...asPaths(secrets),
-      ...given.map((v) => `${v}/secrets`),
+      // And as the disk has it (/tmp/tb is /private/tmp/tb on a Mac).
+      ...asPaths(resolved(secrets)),
+      ...GIVEN.map((v) => `${v}/secrets`),
       // Its usual name, under any folder: on a Mac, Application Support; on
       // Windows, %LOCALAPPDATA% (and %APPDATA%, where Keith's fork kept it).
       'Threadbear/secrets',
@@ -1003,9 +874,14 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     const token = inSecrets ? /(?:^|[\s/=])runner~\d/ : /(?:^|[\s/=])(?:secrets|secret~\d+)\/runner~\d/;
     if (spellings.some((c) => short.test(c) || token.test(c))) return REASON;
     const wild = /[*?[]/.test(command);
+    if (wild && listLegacyTokenPaths(home).length) {
+      const dirs = listLegacyTokenPaths(home).flatMap((file) => asPaths(path.dirname(file))).map(slashed);
+      if (spellings.some((c) => c.includes('claude_config_dir') || dirs.some((d) => c.includes(d + '/')))) return REASON;
+    }
+    if (path.sep === '\\' && spellings.some((c) => /\bthread~\d+\.jso\b/.test(c))) return REASON;
     // The data dir named with a wildcard after it reaches the same files
     // without those words (secr*/*).
-    const dataDir = [...asPaths(home), ...given, 'Application Support/Threadbear', 'AppData/Local/Threadbear', 'AppData/Roaming/Threadbear', '%LOCALAPPDATA%/Threadbear', '$env:LOCALAPPDATA/Threadbear', '%APPDATA%/Threadbear', '$env:APPDATA/Threadbear'].map(slashed);
+    const dataDir = [...asPaths(home), ...asPaths(resolved(home)), ...GIVEN, 'Application Support/Threadbear', 'AppData/Local/Threadbear', 'AppData/Roaming/Threadbear', '%LOCALAPPDATA%/Threadbear', '$env:LOCALAPPDATA/Threadbear', '%APPDATA%/Threadbear', '$env:APPDATA/Threadbear'].map(slashed);
     if (wild && spellings.some((c) => dataDir.some((d) => c.includes(d)))) return REASON;
     return undefined;
   }
@@ -1026,6 +902,9 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
   // file tool reads them either.
   const copies = path.join(home, 'runner', 'git-snapshots');
   const copiesTarget = resolved(copies);
+  const tokens = listProtectedTokenPaths(home);
+  const answers = paths.answers(home);
+  const answersReal = resolved(answers);
   for (const k of PATH_KEYS) {
     const v = input[k];
     if (typeof v !== 'string' || !v) continue;
@@ -1034,7 +913,11 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     // \\\\192.168.1.77\\... waited on the network for seconds (CI, 18 Nov).
     if (path.sep === '\\' && plain(written).startsWith('\\\\')) return SHARE_REASON;
     const real = resolved(v, cwd);
+    if ([real, written, offDataVolume(canonicalPath(written))].some((file) => fold(plain(path.basename(file))).includes(TOKEN_FILE))) return REASON;
+    if (tokens.some((file) => inside(real, file) || inside(written, file))) return REASON;
     if (inside(real, target) || inside(written, secrets) || inside(real, copiesTarget) || inside(written, copies)) return REASON;
+    // Where a link not yet leading anywhere would write too (canonicalPath).
+    if (inside(real, answersReal) || inside(written, answers) || inside(offDataVolume(canonicalPath(written)), answersReal)) return ANSWERS_REASON;
     // On Windows, a share (\\host\share\...) can be any folder of this PC's
     // by a name of its own (C:\Users\me shared as Profile), and a mapped
     // drive resolves to one: no spelling of the data folder says which. So
@@ -1056,9 +939,20 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     const dir = resolved(base, cwd);
     if (path.sep === '\\' && plain(dir).startsWith('\\\\')) return SHARE_REASON;
     const pattern = typeof input.pattern === 'string' ? input.pattern : '';
+    // From a higher ancestor, a flat Glob can only list names at that level.
+    const recursive = tool === 'Grep' || /[\\/]/.test(pattern) || pattern.includes('**');
+    if (fold(pattern).includes(TOKEN_FILE) || fold(String(input.glob ?? '')).includes(TOKEN_FILE)) return GREP_REASON;
+    if (tokens.some((file) => inside(dir, file) || same(dir, path.dirname(file)) || (recursive && (inside(file, dir) || inside(file, abs(base, cwd)))))) return GREP_REASON;
     if (same(dir, resolved(home))) return REASON;
     if (inside(target, dir) && (tool === 'Grep' || /\bsecrets\b|runner-token/i.test(pattern))) return GREP_REASON;
     if (tool === 'Grep' && (inside(copiesTarget, dir) || inside(dir, copiesTarget))) return GREP_REASON;
+    // The answers folder: from it or under it; a Grep from above it; a Glob
+    // whose pattern names it (`.asked-*/*` from above, or its own path), as
+    // for secrets/: an answer's random name is what keeps it another
+    // thread's. Not a Grep's pattern, which is text to find ("masked"), nor
+    // a Glob that only passes through, which lists names its pattern
+    // matches: the same-user boundary's (SECURITY.md).
+    if (inside(dir, answersReal) || (tool === 'Grep' && inside(answersReal, dir)) || (tool === 'Glob' && /\.asked-/i.test(pattern))) return ANSWERS_REASON;
   }
   return undefined;
 }

@@ -5,6 +5,7 @@
 // dispatcher's lookup, so a name can't resolve to a public address for the
 // check and a private one for the connection.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { BlockList, isIP } from "node:net";
 
@@ -77,6 +78,12 @@ function isLoopbackAddress(address: string): boolean {
 export type GuardOptions = {
   // Lets tests reach http://127.0.0.1 servers. Never set in production.
   allowLoopback?: boolean;
+  // For an upstream the owner marked local: this one origin on this
+  // computer (http://127.0.0.1:<port>) and nothing else, on every request
+  // and every redirect, so its token can't be led to another listener.
+  // It has to be a loopback address written as numbers: a name such as
+  // localhost is whatever the resolver says it is.
+  only?: string;
 };
 
 export class BlockedRequestError extends Error {
@@ -92,6 +99,15 @@ const BLOCKED_HOSTNAMES = /(^|\.)(localhost|local|internal|home\.arpa)$/i;
 export function checkUrl(input: string | URL, options: GuardOptions = {}): URL {
   const url = new URL(input);
   const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (options.only !== undefined) {
+    if (url.username || url.password) {
+      throw new BlockedRequestError(`Refusing a URL with credentials in it: ${url.origin}`);
+    }
+    if (url.origin !== options.only || isIP(host) === 0 || !isLoopbackAddress(host) || (url.protocol !== "http:" && url.protocol !== "https:")) {
+      throw new BlockedRequestError(`Refusing ${url.origin}: this local service is only ${options.only}`);
+    }
+    return url;
+  }
   const loopbackOk =
     options.allowLoopback === true &&
     (host === "localhost" || (isIP(host) !== 0 && isLoopbackAddress(host)));
@@ -139,7 +155,8 @@ function guardedLookup(options: GuardOptions = {}) {
       const bad = addresses.find(
         (entry) =>
           isPrivateAddress(entry.address) &&
-          !(options.allowLoopback && isLoopbackAddress(entry.address)),
+          // With `only`, checkUrl let nothing through but a loopback number.
+          !((options.allowLoopback || options.only !== undefined) && isLoopbackAddress(entry.address)),
       );
       if (bad || addresses.length === 0) {
         const blockedError = new BlockedRequestError(
@@ -156,6 +173,73 @@ function guardedLookup(options: GuardOptions = {}) {
 }
 
 const MAX_REDIRECTS = 5;
+// Leave room around the gateway's 10 MiB result for JSON-RPC and SSE framing.
+const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
+const MAX_TOOL_LIST_BYTES = 4 * 1024 * 1024;
+
+// One listTools() can fetch many pages before returning. Carry one counter
+// across the SDK's calls, separate from concurrent lists and tool calls.
+const activeRequest = new AsyncLocalStorage<{ remainingBytes: number; stop: AbortController }>();
+
+export function withResponseBudget<T>(
+  kind: "list" | "call",
+  signal: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>,
+  maxBytes = kind === "list" ? MAX_TOOL_LIST_BYTES : MAX_RESPONSE_BYTES,
+): Promise<T> {
+  const stop = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+  return activeRequest.run({ remainingBytes: maxBytes, stop }, () => work(combined));
+}
+
+// The legacy transport can try to resume a failed SSE request by event
+// ID even after the caller has stopped waiting for it.
+export function scheduleResponseReconnect(reconnect: () => void, delayMs: number): (() => void) | void {
+  const signal = activeRequest.getStore()?.stop.signal;
+  if (signal?.aborted) return;
+  const timer = setTimeout(() => {
+    if (!signal?.aborted) reconnect();
+  }, delayMs);
+  return () => clearTimeout(timer);
+}
+
+async function limitResponse(response: Response, requestHeaders: Headers): Promise<Response> {
+  if (!response.body) return response;
+  // MCP accepts SSE on both GET and POST. OAuth discovery and token refresh
+  // inside a call have their own limits, separate from its reply.
+  const active = requestHeaders.get("accept")?.includes("text/event-stream") ? activeRequest.getStore() : undefined;
+  const budget = active ?? { remainingBytes: MAX_RESPONSE_BYTES };
+  function stopResponse(): Error {
+    const error = new Error("Connector exceeded the response limit. Ask for a smaller page or fewer items.");
+    // Aborting can synchronously start the SDK's cancellation POST, which
+    // needs a fresh budget to read its acknowledgement.
+    if (active) activeRequest.exit(() => active.stop.abort(error));
+    return error;
+  }
+  const length = response.headers.get("content-length");
+  if (length && !response.headers.has("content-encoding") && Number(length) > budget.remainingBytes) {
+    const error = stopResponse();
+    await response.body.cancel();
+    throw error;
+  }
+  // Undici has decoded compression here. A stream error cancels the source
+  // and reaches the SDK before it can finish buffering a JSON or SSE reply.
+  const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      budget.remainingBytes -= chunk.byteLength;
+      if (budget.remainingBytes < 0) {
+        // The SDK reads SSE in the background. A stream error alone would
+        // leave its caller waiting for the request timeout.
+        throw stopResponse();
+      }
+      controller.enqueue(chunk);
+    },
+  }));
+  const limited = new Response(body, response);
+  // The SDK resolves manual redirects relative to the fetched URL.
+  Object.defineProperty(limited, "url", { value: response.url });
+  return limited;
+}
 
 export type GuardedFetch = typeof fetch;
 
@@ -202,12 +286,12 @@ export function createGuardedFetch(options: GuardOptions = {}): GuardedFetch {
         response.status === 304 ||
         !location
       ) {
-        return response;
+        return limitResponse(response, headers);
       }
+      await response.body?.cancel();
       if (hop >= MAX_REDIRECTS) {
         throw new BlockedRequestError(`Too many redirects from ${url.origin}`);
       }
-      await response.body?.cancel();
       const next = checkUrl(new URL(location, url), options);
       if (next.origin !== url.origin) {
         // An upstream's own token must never follow a redirect elsewhere.

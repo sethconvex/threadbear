@@ -46,16 +46,13 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   answer may add `built`, where the agent has already built it.
   Missing descriptions fail every call, including retries from a session
   with a stale schema. A rejected call missing descriptions cannot become
-  the fallback card if the model stops there. The same check covers choices
-  a coordinator inherits from a saved question. The coordinator adds a
-  description to its own “Not now” answer.
+  the fallback card if the model stops there.
   For ordinary threads the runner checks each direct approval question
   ("Merge PR #407?", "Should I send it?") on every call. It asks the agent
   to supply at least two answers on that question, even if it links to a PR
   or another question already has answers. A refused card with missing
   choices cannot become the fallback. Free-form questions and steps can
   omit options. A comparison can carry the choices in its review window.
-  Coordinators check their own choices, including answers from saved tasks.
   `suggested` is the index of the
   agent's own pick (dropped unless it points at an option). `links` (up
   to three) are where to go to do it or judge it, `{ title, url }`: a web
@@ -122,7 +119,7 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   ("" for an answer that isn't built), and the card marks each built answer
   Ready, with a "Built in <last part> ↗" line that opens the place without
   picking the answer. `optionBuilt` goes up with the thread's row from
-  backend API 142, so the relay, the iPhone and the website mark Ready too;
+  backend API 154, so the relay, the iPhone and the website mark Ready too;
   an older backend gets the asks without it.
   The card draws answers as rows, a circle, the label,
   a star and "Recommended" on the suggested one and the note under it, in a box. The
@@ -878,11 +875,9 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   the summary's `asks` (each with `ticked?: true`) and `asksSeq`. Any
   later turn closes it (a completed one that says `you` opens the next),
   and older cards keep the ticks their last `asks.ticked` gave them.
-  [Coordinator cards](coordinators.md#project-coordinators) stay open across
-  unchanged background repeats. `turn.completed` carries
-  `carriedAsks: { seq, ticked? }` with the original sequence and current
-  ticks alongside the regular `asks`. The Mac keeps the original card and drafts.
-  Answers and postponements still use the latest completion sequence.
+  A transcript from before project coordinators were removed (16 Dec 2026)
+  can have a `turn.completed` with `carriedAsks: { seq, ticked? }` and asks
+  with a `taskId`. The runner writes neither now; a client may ignore them.
   Ticking never sends anything: a reply is Mike's to write, and one reply
   often answers several asks.
 - **Answering.** The app shows the open card's asks under the agent's
@@ -926,9 +921,10 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   Only Mike's apps send `answers`: the gate drops them from a thread's key.
 - **Rule asks.** With the memoryVault experiment on, each rule the agent proposed with `propose_rule`
   that turn gets an ask the runner adds after all the agent's own, in the room left (at most three; none for a tainted thread),
-  worded from the signed proposal (`Add this rule to <where>: "<line>"`, the line Markdown-escaped, options `Add` and `Skip`),
-  so the card needs Mike. Add or Skip in `answers` approves or dismisses it once the ask's signed binding holds and the proposal is what it showed (no Add from a phone view the scrubbing changed);
-  settled in Librarian or already in the rules, the ask is `resolved`. More in runner/src/experiments/memoryVault.md.
+  worded from the signed proposal (`Add this rule to <where>: "<line>"`, `Replace this rule in <where>: "<old>" with: "<line>"` or `Remove this rule from <where>: "<old>"` (`these rules`, each quoted, for several old lines), each line Markdown-escaped and whole, up to 1,500 characters; options `Add`, `Replace` or `Remove`, and `Skip`),
+  so the card needs Mike. The ask's `rule` (`AskRule`, backend API 150) says the same in parts, for an app that draws the change in a block of its own in place of the words: `title` (the question), `remove` (the lines taken out) and `add` (the lines put in), each drawn as plain text, never Markdown. An app that draws the parts draws nothing else of the ask but its buttons (no `why`, `where`, links or option notes: a rule ask has none), and sends the parts it drew back with its answer (`answers[].rule`), since they aren't in the words an answer names its ask by, with the buttons it drew (`answers[].options`, for any ask) and `answers[].extras: true` when it drew anything else of an ask (a reason, a note under a button, a link), which stops a rule ask's answer doing anything.
+  Its button or Skip in `answers` approves or dismisses it once the ask's signed binding holds and the proposal is what its words and its `rule` showed, on the card's record and in the answer's `rule` when it has one (nothing approved from a phone view the scrubbing changed);
+  settled in Librarian, already in the rules, or no longer possible (a line it replaces changed, went or doubled, when the proposal is dismissed), the ask is `resolved`. More in runner/src/experiments/memoryVault.md.
 - **Asks settled elsewhere.** An ask on an idle inbox thread's open card
   that Mike has already settled by what he said in another thread (he made that decision there, or started or turned
   down the job it offers) is `resolved` by the runner (`settleAsksElsewhere`), once the librarian's small model has
@@ -941,14 +937,15 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   each option would do. An ask he settled only part of there stays open, and the thread gets a quiet
   cross-thread note of what is under way, once for each card and thread. The check runs a few seconds after he writes in a thread (messages sent within those seconds
   are read together), and when a turn ends with a card (one its CLI opened by itself too), against threads he wrote in
-  during the last day. A thread's opening prompt counts as his only when nothing else started the thread. Not for ticked asks, rule asks or a coordinator's card.
+  during the last day. A thread's opening prompt counts as his only when nothing else started the thread. Not for ticked asks or rule asks.
   Mike, 9 Dec 2026: he picked a fix in one thread and started a job in another, and a third thread's card, written
   before either, still asked whether to start both. More in docs/guide.md, "Between related threads".
 
 ```ts
-type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: AskLink[] }
+type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: AskLink[]; rule?: AskRule }
+type AskRule = { title: string; remove?: string[]; add?: string[] }  // a rule ask's change in parts, made by the runner alone ("Rule asks")
 type AskLink = { title: string; url: string }
-type AskAnswer = { action: string; answer: string } // an ask's action and the answer he picked
+type AskAnswer = { action: string; answer: string; options?: string[]; rule?: AskRule; extras?: true } // an ask's action and the answer he picked; `options`: the buttons the app drew, `rule`: a rule ask's parts as it drew them, `extras`: it drew more than the ask's words or parts and its buttons (all three threads.send only, never stored)
 type OpenAsk = Ask & { ticked?: true }
 ```
 
@@ -1007,9 +1004,9 @@ that isn't archived):
 
 | `waitState` | Section | What it means |
 |---|---|---|
-| `working` | Running | A turn is running or starting, or a message from Mike (or another thread) waits in the runner's queue and will start one by itself: not on a card or out of usage, no hold on its turns, not a paused coordinator, no deferred schedule at the front of the queue, and no failed start since its last turn opened (`Runner.queueStarts`). |
-| `job` | Running | No turn, a background job or (for a project coordinator) a helper still going, and nothing asked of Mike that it isn't still working on. |
-| `onThreads` | Running | Its agent put it away to hear back from other threads (`waitingOn`). |
+| `working` | Running | A turn is running or starting, or a message from Mike (or another thread) waits in the runner's queue and will start one by itself: not on a card or out of usage, no hold on its turns, no deferred schedule at the front of the queue, and no failed start since its last turn opened (`Runner.queueStarts`). |
+| `job` | Running | No turn, a background job still going, and nothing asked of Mike that it isn't still working on. |
+| `onThreads` | Running | Its agent put it away to hear back from other threads (`waitingOn`), or a council it asked for is working (threads.md, "A council"). |
 | `landing` | Running | Its agent put it away until something it watches for, with commits not on main, or until GitHub workflow runs finish (`awaitingRuns`). |
 | `appRestart` | Running | Its agent put it away until the app restarts onto what it landed (`awaitingAppRestart`). |
 | `sending` | Running | Only an app's own guess while a message is on its way; never sent. |
@@ -1019,7 +1016,7 @@ that isn't archived):
 | `limit` | Inbox | Out of usage (`waitingForRoom`); carries on at the reset, but counts as wanting him. |
 | `done` | Inbox | Finished with nothing for him. |
 | `scheduled` | Hibernating | Idle, nothing for him, and a schedule will message it. |
-| `hibernating` | Hibernating | Snoozed and not waiting on its own work, or a quiet project coordinator idle with nothing for him. |
+| `hibernating` | Hibernating | Snoozed and not waiting on its own work. |
 | `archived` | Archived | Archived. |
 
 The moves between them are listed once, in `WAIT_MOVES`; a move it doesn't

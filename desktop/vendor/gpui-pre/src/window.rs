@@ -7308,6 +7308,7 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Enable accessibility tree construction from the next test frame.
     #[cfg(any(test, feature = "test-support"))]
     pub fn activate_a11y_for_test(&mut self) {
         self.a11y.activate_for_test();

@@ -14,11 +14,34 @@ pub struct ReadyTask {
     pub expires_at: i64,
 }
 
+/// One of the user's tasks an agent has finished: it closes when they
+/// archive that thread, unless they untick it on the done card first (`on`).
+/// Local to its runner (docs/protocol/task-workspace.md, "Closing with the
+/// thread").
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskClosing {
+    pub thread_id: String,
+    pub on: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTask {
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub ready: Option<ReadyTask>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub closing: Option<TaskClosing>,
+    /// The fields the runner's small model filled in from what was typed
+    /// (`list`, `priority`, `projects`, `tags`, `due`, `kind`), until someone
+    /// changes them. Local to its runner (runner/src/task-autofill.ts).
+    #[serde(default)]
+    pub auto_filled: Vec<String>,
+    /// The fields that model is filling in right now, from the save until
+    /// it answers (`title` too, for long text): drawn greyed out until they
+    /// land. Local to its runner.
+    #[serde(default)]
+    pub auto_filling: Vec<String>,
     pub id: String,
     pub number: u32,
     pub project_id: String,
@@ -58,6 +81,9 @@ pub struct ProjectTask {
     pub rev: u64,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub created_at: Option<String>,
+    /// Who added it: "you", "agent" or "librarian".
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -253,6 +279,11 @@ pub enum ThreadLive {
 }
 
 impl ProjectTask {
+    /// Whether the runner's model is still filling in `field` (`auto_filling`).
+    pub fn filling(&self, field: &str) -> bool {
+        self.auto_filling.iter().any(|f| f == field)
+    }
+
     /// project_id is the storage key and stays put when a task is refiled.
     pub fn memberships(&self) -> &[String] {
         self.project_ids.as_deref().unwrap_or_else(|| {
@@ -289,12 +320,13 @@ impl ProjectTask {
         if lives.contains(&ThreadLive::NeedsYou) {
             return Status::NeedsYou;
         }
-        // A question whose linked thread is actively running is being worked
-        // on, so don't keep nagging the user as NeedsYou until it stops.
-        if self.is_question() && lives.contains(&ThreadLive::Running) {
+        // A question or a task on Mike whose linked thread is running is being
+        // worked on, so it doesn't nag him as NeedsYou until the thread stops.
+        let on_mike = self.is_question() || matches!(self.owner, Some(Owner::You));
+        if on_mike && lives.contains(&ThreadLive::Running) {
             return Status::Doing;
         }
-        if self.is_question() || matches!(self.owner, Some(Owner::You)) {
+        if on_mike {
             return Status::NeedsYou;
         }
         if self.state == State::Doing || lives.contains(&ThreadLive::Running) {
@@ -567,6 +599,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn a_task_says_which_fields_the_model_is_still_filling() {
+        let t: ProjectTask = serde_json::from_value(task(
+            "a",
+            1,
+            "todo",
+            json!({ "autoFilling": ["title", "due"], "autoFilled": ["projects"] }),
+        ))
+        .unwrap();
+        assert!(t.filling("title") && t.filling("due") && !t.filling("projects"));
+        let plain: ProjectTask = serde_json::from_value(task("b", 2, "todo", json!({}))).unwrap();
+        assert!(plain.auto_filling.is_empty() && !plain.filling("title"));
+    }
+
     fn task(id: &str, n: u32, state: &str, extra: Value) -> Value {
         let mut v = json!({ "id": id, "number": n, "projectId": "p", "type": "task", "title": format!("T{n}"), "state": state, "threadIds": [], "order": n, "by": "agent", "rev": 1, "createdAt": "", "updatedAt": "" });
         for (k, x) in extra.as_object().unwrap() {
@@ -637,10 +683,29 @@ mod tests {
                 "todo",
                 json!({ "type": "question", "threadIds": ["th_wait"] })
             ),
+            task(
+                "t_yr",
+                9,
+                "todo",
+                json!({ "owner": { "kind": "you" }, "threadIds": ["th_run"] })
+            ),
+            task(
+                "t_yw",
+                10,
+                "todo",
+                json!({ "owner": { "kind": "you" }, "threadIds": ["th_run", "th_wait"] })
+            ),
+            task(
+                "t_yi",
+                11,
+                "todo",
+                json!({ "owner": { "kind": "you" }, "threadIds": ["th_idle"] })
+            ),
         ]));
         let live = |id: &str| match id {
             "th_wait" => Some(ThreadLive::NeedsYou),
             "th_run" => Some(ThreadLive::Running),
+            "th_idle" => Some(ThreadLive::Idle),
             _ => None,
         };
         let statuses: Vec<Status> = list.iter().map(|t| t.status(live)).collect();
@@ -654,6 +719,9 @@ mod tests {
                 Status::Waiting,
                 Status::Done,
                 Status::Doing,
+                Status::NeedsYou,
+                Status::Doing,
+                Status::NeedsYou,
                 Status::NeedsYou,
             ]
         );

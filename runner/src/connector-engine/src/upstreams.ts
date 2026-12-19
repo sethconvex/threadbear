@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   Client,
+  InMemoryResponseCacheStore,
   SdkError,
   SdkErrorCode,
   SdkHttpError,
@@ -39,7 +40,7 @@ import { type Logger, errorMessage, silentLogger } from "./log.ts";
 import { type Separator, SEPARATORS, nameTools } from "./naming.ts";
 import { FileOAuthProvider, NeedsSignInError, deleteTokens, singleFlightAuth } from "./oauth.ts";
 import { readSecretFile, secretPath } from "./secretFiles.ts";
-import { BlockedRequestError, type GuardedFetch } from "./ssrf.ts";
+import { BlockedRequestError, type GuardedFetch, scheduleResponseReconnect, withResponseBudget } from "./ssrf.ts";
 import type { ToolResult } from "./approvals.ts";
 import { VERSION } from "./version.ts";
 
@@ -114,6 +115,10 @@ export type UpstreamDeps = {
   layout: Layout;
   publicUrl: string;
   fetch: GuardedFetch;
+  // For an upstream marked local: a fetch that reaches that one origin on
+  // this computer, which fetch refuses, and nothing else. Without it a
+  // local upstream can't connect.
+  localFetch?: (origin: string) => GuardedFetch;
   log?: Logger;
   connectTimeoutMs?: number;
   // Called when an upstream's state or tool list changes.
@@ -122,6 +127,53 @@ export type UpstreamDeps = {
   googleEndpoints?: GoogleEndpoints;
   googleApiBase?: string;
 };
+
+// The SDK stores the combined JSON before listTools returns, and can
+// use it for call headers even after a rejected list_changed refresh.
+// A refused cache write is nonfatal to the SDK, so check the return too.
+class RemoteCache extends InMemoryResponseCacheStore {
+  override set(...[key, entry]: Parameters<InMemoryResponseCacheStore["set"]>) {
+    if (key.method === "tools/list") assertToolListFits(JSON.parse(entry.value).tools);
+    return super.set(key, entry);
+  }
+}
+
+// Includes the SDK's automatic list_changed and header refresh requests.
+class RemoteClient extends Client {
+  override async listTools(...[params, options]: Parameters<Client["listTools"]>) {
+    const list = await withResponseBudget("list", options?.signal, (signal) =>
+      super.listTools(params, { ...options, cacheMode: "refresh", signal }));
+    assertToolListFits(list.tools);
+    return list;
+  }
+
+  override callTool(...[params, options]: Parameters<Client["callTool"]>) {
+    return withResponseBudget("call", options?.signal, (signal) =>
+      super.callTool(params, { ...options, signal }));
+  }
+}
+
+// Bound the work of expanding and hashing both views, including nested
+// schemas and annotations. Stop at the first limit, never publish a prefix.
+export function assertToolListFits(tools: Tool[]): void {
+  if (tools.length > 1024) throw new Error("Connector returned too many tools.");
+  let remaining = 100_000;
+  function checkValue(value: unknown, depth: number): void {
+    if (depth > 64) throw new Error("Connector tool metadata is too deep.");
+    if (--remaining < 0) throw new Error("Connector tool metadata has too many entries.");
+    if (typeof value !== "object" || value === null) return;
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) checkValue((value as Record<string, unknown>)[key], depth + 1);
+    }
+  }
+  for (const tool of tools) {
+    if (tool.name.length > 1024 || (tool.title?.length ?? 0) > 1024 ||
+        (tool.annotations?.title?.length ?? 0) > 1024 || (tool.description?.length ?? 0) > 65_536) {
+      throw new Error("Connector tool name, title or description is too long.");
+    }
+    checkValue(tool, 0);
+  }
+}
 
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const LIST_TIMEOUT_MS = 30_000;
@@ -199,6 +251,10 @@ export class UpstreamConnection {
   private readonly log: Logger;
   private views = emptyViews();
   private client?: Client;
+  // The client while it is still saying hello. Closed on stop like the
+  // ready one, or a slow service's late answer would get one more request,
+  // token and all, at the address this connection was made for.
+  private starting?: Client;
   private connecting?: Promise<void>;
   private backoffMs = MIN_BACKOFF_MS;
   private retryTimer?: NodeJS.Timeout;
@@ -316,11 +372,13 @@ export class UpstreamConnection {
     }
     this.state = "connecting";
     this.lastAttemptAt = Date.now();
-    const client = new Client(
+    const UpstreamClient = this.config.type === "http" ? RemoteClient : Client;
+    const client = new UpstreamClient(
       { name: "connectors", version: VERSION },
       {
         capabilities: {},
         jsonSchemaValidator: passThroughValidator,
+        responseCacheStore: this.config.type === "http" ? new RemoteCache() : undefined,
         listChanged: {
           tools: {
             onChanged: (error, tools) => {
@@ -360,7 +418,12 @@ export class UpstreamConnection {
           this.scheduleRetry();
         }
       };
-      await client.connect(transport, { timeout: this.deps.connectTimeoutMs ?? 30_000 });
+      this.starting = client;
+      try {
+        await client.connect(transport, { timeout: this.deps.connectTimeoutMs ?? 30_000 });
+      } finally {
+        if (this.starting === client) this.starting = undefined;
+      }
       // Stopped, signed out or reconnected while this was starting: close
       // it, or a stdio child outlives the gateway (seen under heavy load).
       if (generation !== this.generation || this.stopped) {
@@ -469,7 +532,8 @@ export class UpstreamConnection {
       if (!authProvider.hasTokens()) throw new NeedsSignInError(config.id);
     }
     return new StreamableHTTPClientTransport(new URL(config.url), {
-      fetch: this.deps.fetch,
+      fetch: this.fetchFor(config),
+      reconnectionScheduler: scheduleResponseReconnect,
       authProvider: authProvider ? singleFlightAuth(authProvider) : undefined,
       requestInit: { headers },
     });
@@ -703,6 +767,13 @@ export class UpstreamConnection {
     this.log.info(`${this.id}: disconnected, tokens deleted`);
   }
 
+  // One per connection, kept across reconnects.
+  private localFetch: GuardedFetch | undefined;
+  private fetchFor(config: HttpUpstreamConfig): GuardedFetch {
+    if (!config.local || !this.deps.localFetch) return this.deps.fetch;
+    return (this.localFetch ??= this.deps.localFetch(new URL(config.url).origin));
+  }
+
   /**
    * Starts an interactive sign-in and returns the provider URL to send
    * the owner's browser to, or null if it was already authorized (a refresh).
@@ -745,9 +816,10 @@ export class UpstreamConnection {
   }
 
   private async closeClient(): Promise<void> {
-    const client = this.client;
+    const clients = [this.client, this.starting];
     this.client = undefined;
-    if (client) await client.close().catch(() => {});
+    this.starting = undefined;
+    for (const client of clients) if (client) await client.close().catch(() => {});
   }
 
   async stop(): Promise<void> {

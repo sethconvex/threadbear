@@ -443,6 +443,12 @@ data class PhoneMessage(
     val wakeReason: String? = null,
     /** The asks answered by this user message (backend API 89). */
     val answers: List<AskAnswer>? = null,
+    /**
+     * A note's pill and box as the runner describes them (role note): its
+     * kind, headline, detail and facts. Optional: without one the phone reads
+     * the note's sentence (NoteView.sentence), and a bad one is dropped, not the row.
+     */
+    val noteCard: NoteCard? = null,
 ) {
     companion object {
         fun read(o: JsonObject): PhoneMessage = PhoneMessage(
@@ -469,6 +475,7 @@ data class PhoneMessage(
             planDecision = o.str("planDecision"),
             wakeReason = o.str("wakeReason"),
             answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
+            noteCard = o.obj("noteCard")?.let { runCatching { NoteCard.read(it) }.getOrNull() },
         )
     }
 }

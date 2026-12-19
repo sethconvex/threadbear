@@ -69,7 +69,8 @@ export function phoneReview(review: DesignReview, noPreview: ReadonlySet<string>
     ...(review.recommended ? { recommended: review.recommended } : {}),
     draft: { ...phoneDraft(review.response ?? review.draft), nextMark: Math.max(0, ...(review.draft.marks ?? []).map((m) => m.n)), markCount: review.draft.marks?.length ?? 0 },
     options: review.options.map((option) => ({
-      id: option.id, title: option.title,
+      id: option.id, title: option.question ? `${option.question} · ${option.title}${option.suggested ? ' ★' : ''}`.slice(0,200).replace(/[\uD800-\uDBFF]$/, '') : option.title,
+      ...(option.question ? {question:option.question, optionTitle:option.title, suggested:!!option.suggested} : {}),
       // A shot's own note goes with the option's: the phone has one place for them.
       ...(optionWords(option) ? { note: optionWords(option) } : {}),
       ...(option.reference ? { reference: true } : {}),

@@ -405,6 +405,8 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     ].join('\n'),
   );
   const child = spawn(process.execPath, [runnerScript], { stdio: 'ignore' });
+  let childExited = false;
+  child.once('exit', () => { childExited = true; });
   let workerPid = 0;
   try {
     const pidIn = (file: string) => (fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8').trim()) : 0);
@@ -418,7 +420,7 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     assert.equal(alive(wrapperPid), false, 'wrapper should have exited before landing SIGKILL');
 
     child.kill('SIGKILL');
-    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    if (!childExited) await new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
     await patiently(() => !alive(workerPid));
     assert.equal(alive(workerPid), false, `background worker pid ${workerPid} should have been killed after landing SIGKILL`);

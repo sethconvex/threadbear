@@ -782,14 +782,14 @@ export type LandOptions = {
   // Approved `refs/heads/main` SHA (`--expect-base <sha>`): refuses if main
   // has moved since in a way the approval doesn't cover (approvalLapsed).
   expectBase?: string;
-  // Parent directory under the runner's home (write-denied by Claude's
-  // Seatbelt sandbox) where each `expectCommit` landing creates a fresh
+  // Parent directory under the runner's home (no thread below Full access
+  // may write there) where each `expectCommit` landing creates a fresh
   // throwaway clone and deletes it in `finally`. Defaults to `os.tmpdir()`.
   sealedRoot?: string;
   // Main checkout's trusted worktree setup command, run inside the fresh
   // sealed clone after `prepare()` and before `runCheck()`.
   setup?: string;
-  // Runner home dir (`cfg.home`): when set, successful unsandboxed landings
+  // Runner home dir (`cfg.home`): when set, successful landings the runner runs
   // stamp `<home>/runner/landed-main.json` so `RunnerUpdater` knows `main`
   // moved via `tb land` rather than a restricted thread (`main-vouch.ts`).
   home?: string;

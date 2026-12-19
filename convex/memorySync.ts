@@ -8,6 +8,12 @@
 // the main Mac's agents. What a runner key's own agents save comes back as an
 // offer (sync:offerMemory) that only the owner reads, as data for the nightly
 // retro to fold in or drop, never as memory.
+//
+// Which runners read them is the owner's word too, one runner at a time (API
+// 144, `memoryAccess` on its runners row): a runner key never chosen, or
+// switched off, reads no file and offers nothing. Before, any live runner key
+// read them all, and a runner Mike had left shared memory off on held his
+// whole vault (16 Dec 2026).
 import type { MutationCtx, QueryCtx } from './_generated/server';
 
 // Plain checks with no Convex imports, so the runner's tests can hold its
@@ -118,4 +124,21 @@ export async function memoryAfter(ctx: { db: QueryCtx['db'] }, after: number): P
   const rows = page.slice(0, MEMORY_PAGE).map((r) => ({ path: r.path, hash: r.hash, text: r.text, ...(r.gone ? { gone: true as const } : {}), seq: r.seq }));
   const top = await ctx.db.query('memoryFiles').withIndex('by_seq').order('desc').first();
   return { rows, more, seq: top?.seq ?? 0 };
+}
+
+// What the main Mac has said about a runner: `on` (it gets the files), `off`
+// (it doesn't, and removes the copy it has) or `unset` (never chosen: it gets
+// nothing, and what it has stays as it is).
+export type MemoryAccess = 'on' | 'off' | 'unset';
+
+export async function findMemoryAccess(ctx: { db: QueryCtx['db'] }, runnerId: string): Promise<MemoryAccess> {
+  const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  return row?.memoryAccess ?? 'unset';
+}
+
+// Back to never chosen: a new key for a runner id may be another machine
+// under it, so it starts with nothing, as its shared logins do.
+export async function clearMemoryAccess(ctx: Db, runnerId: string): Promise<void> {
+  const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  if (row?.memoryAccess !== undefined) await ctx.db.patch('runners', row._id, { memoryAccess: undefined });
 }

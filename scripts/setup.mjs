@@ -170,7 +170,7 @@ function has(cmd) {
 }
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(new TextDecoder().decode(fs.readFileSync(file)));
   } catch {
     return {};
   }
@@ -182,7 +182,8 @@ function readJson(file) {
 function readRunnerJson() {
   let text;
   try {
-    text = fs.readFileSync(runnerJsonPath, 'utf8');
+    // TextDecoder skips the UTF-8 BOM some Windows editors write.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(runnerJsonPath));
   } catch (e) {
     if (e.code === 'ENOENT') {
       // A link to a file that has gone is a runner.json that's there.

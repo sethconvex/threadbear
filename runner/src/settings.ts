@@ -10,7 +10,7 @@ import type { Notification } from './runner.ts';
 import type { Models } from './models/index.ts';
 import type { BringInSetting } from './bring-in.ts';
 import { DEFAULT_BRING_IN_DAYS, parseBringIn } from './bring-in.ts';
-import { EXPERIMENTS, experimentOn, type Experiment } from './experiments.ts';
+import { EXPERIMENTS, REMOVED_EXPERIMENTS, experimentOn, type Experiment } from './experiments.ts';
 
 // One experiment as Settings > General lists it, with its switch.
 type ExperimentSetting = {
@@ -172,7 +172,9 @@ export class SettingsService {
       }
     }
     const known = this.experimentList.map((x) => x.id);
-    for (const id of Object.keys(u.experiments ?? {})) {
+    // A removed experiment's switch, from an app that still shows it: dropped.
+    const experiments = Object.fromEntries(Object.entries(u.experiments ?? {}).filter(([id]) => !REMOVED_EXPERIMENTS.includes(id)));
+    for (const id of Object.keys(experiments)) {
       if (!known.includes(id)) throw bad(`No experiment called ${id}. Experiments: ${known.join(', ') || 'none'}`);
     }
 
@@ -236,7 +238,7 @@ export class SettingsService {
       }
     }
     // Read at each use (experimentOn), so this takes effect at once.
-    if (u.experiments && Object.keys(u.experiments).length) json.experiments = { ...json.experiments, ...u.experiments };
+    if (Object.keys(experiments).length) json.experiments = { ...json.experiments, ...experiments };
     writeRunnerJson(this.cfg.home, json);
     return this.changed();
   }

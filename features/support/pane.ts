@@ -11,8 +11,6 @@ export type PaneSection = {
   count: number;
   folded: boolean;
   rows: PaneRow[];
-  hasCoordinator?: boolean;
-  coordinatorOpenTasks?: number;
   /** The project's own open tasks (projectTasks experiment), when on. */
   projectTasksOpen?: number | null;
   state?: string | null;

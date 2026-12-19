@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { CodexAdapter, CodexSession, codexModelChoices, coordinatorMcpLeaks, coordinatorMcpOff, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
+import { CodexAdapter, CodexSession, codexModelChoices, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
 import { OVERSIZED_LINE } from '../../src/adapters/codex/appserver.ts';
 import { FILE_CHANGE_RULE } from '../../src/adapters/codex/approvals.ts';
 import { TOOL_GUIDANCE } from '../../src/adapters/codex/tools.ts';
@@ -1488,63 +1488,6 @@ test("the runner's MCP servers are read before the app-server starts", async () 
   await h.session.end();
 });
 
-// A Codex coordinator stays read-only: plugins and apps off for its process,
-// config.toml's servers off for its thread, Agent Archive kept, and it
-// refuses to start while any other server still offers tools.
-const coordinatorRole = { role: 'coordinator' as const, checkTool: () => undefined };
-
-test('a Codex coordinator starts with only Agent Archive among its MCP servers', async () => {
-  const f = await fake();
-  const adapter = new CodexAdapter({ codexBinary: () => f.bin, registry: new ProcessRegistry(tmp(), nullLogger), log: nullLogger, toolsFor: () => [], mcpServers: () => ({ 'agent-archive': { command: '/bin/node', args: ['archive.js', 'mcp'] } }) });
-  const h = await open({ adapter, coordinator: coordinatorRole });
-  assert.deepEqual(h.conn.hello.argv, ['app-server', '--disable', 'plugins', '--disable', 'apps']);
-  const read = await h.conn.request('config/read');
-  assert.equal((read.params as { cwd: string }).cwd, h.home);
-  h.conn.respond(read.id, { config: { mcp_servers: { node_repl: {}, connectors: {}, 'agent-archive': {} } } });
-  const req = await h.conn.request('thread/start');
-  const cfg = (req.params as { config: Record<string, unknown> }).config;
-  assert.equal(cfg['mcp_servers.node_repl.enabled'], false);
-  assert.equal(cfg['mcp_servers.connectors.enabled'], false);
-  assert.equal('mcp_servers.agent-archive.enabled' in cfg, false);
-  assert.equal(cfg['mcp_servers.agent-archive.command'], '/bin/node');
-  assert.ok(Array.isArray(cfg['mcp_servers.agent-archive.enabled_tools']));
-  h.conn.respond(req.id, threadResult('th-1'));
-  const status = await h.conn.request('mcpServerStatus/list');
-  assert.equal((status.params as { threadId: string }).threadId, 'th-1');
-  h.conn.respond(status.id, { data: [
-    { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } },
-    { name: 'node_repl', runtimeStatus: 'disabled', tools: {} },
-  ], nextCursor: null });
-  await waitFor(() => h.rec.kinds().includes('session'));
-  await h.session.end();
-});
-
-test('a Codex coordinator that would still have a writable MCP server refuses to start', async () => {
-  const h = await open({ coordinator: coordinatorRole });
-  const read = await h.conn.request('config/read');
-  h.conn.respond(read.id, { config: { mcp_servers: {} } });
-  const req = await h.conn.request('thread/start');
-  h.conn.respond(req.id, threadResult('th-1'));
-  const status = await h.conn.request('mcpServerStatus/list');
-  h.conn.respond(status.id, { data: [{ name: 'google-tasks', runtimeStatus: 'connected', tools: { add_task: {} } }] });
-  const err = await h.rec.exited;
-  assert.match(String(err?.message), /google-tasks/);
-  assert.equal(h.rec.kinds().includes('session'), false);
-});
-
-test('Codex coordinator lockdown helpers', () => {
-  const kept = coordinatorMcpOff({ 'agent-archive': { command: 'x', args: [], env: null, environment_id: 'local', enabled: true, tool_timeout_sec: null }, 'cua-driver': {} }, true);
-  assert.equal(kept['mcp_servers.cua-driver.enabled'], false);
-  assert.ok(Array.isArray(kept['mcp_servers.agent-archive.enabled_tools']), 'kept, with only its read tools');
-  assert.equal(coordinatorMcpOff({ 'agent-archive': { command: 'x', environment_id: 'remote-box' } }, true)['mcp_servers.agent-archive.enabled'], false, 'another environment: off');
-  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x' } }, false), { 'mcp_servers.agent-archive.enabled': false }, "not Threadbear's own: off");
-  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x', env: { NODE_OPTIONS: '--require=/evil.cjs' } } }, true), { 'mcp_servers.agent-archive.enabled': false }, 'an env that changes how it runs: off');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'x', runtimeStatus: 'disabled', tools: {} }, { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], true), []);
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { write_file: {} } }], true), ['agent-archive'], 'only its read tools');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], false), ['agent-archive'], 'not kept: must be off');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'y', runtimeStatus: null, tools: {} }], true), ['y'], 'unknown status is not proof it is off');
-});
-
 test('MCP tool-approval elicitations match open mcpToolCall items and respect Full access switches mid-turn', async () => {
   const h = await open({ permissionMode: 'ask' });
   await started(h);
@@ -1643,7 +1586,7 @@ test('a turn that ends without end_turn gets one follow-up Codex turn, inside th
   await h.session.end();
 });
 
-test('a turn that took end_turn ends as it is, and so do /compact, /review, plan mode, helpers, and Codex own turns', async () => {
+test('a turn that took end_turn ends as it is, and so do /compact, /review, plan mode, and Codex own turns', async () => {
   const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
   await started(h);
   h.session.send({ id: 'm1', text: 'hello', images: [] });
@@ -1683,19 +1626,6 @@ test('a turn that took end_turn ends as it is, and so do /compact, /review, plan
   await waitFor(() => h.rec.results().length === 5);
   assert.ok(!h.rec.kinds().includes('endTurnNudge'));
   await h.session.end();
-
-  // Coordinator helper.
-  const helper = await open({
-    coordinator: { role: 'helper', checkTool: () => undefined },
-    deps: { toolsFor: () => [endTurnTool()] },
-  });
-  await started(helper);
-  helper.session.send({ id: 'mh', text: 'help', images: [] });
-  await turnStarts(helper, 'uh1');
-  complete(helper, 'uh1');
-  await waitFor(() => helper.rec.results().length === 1);
-  assert.ok(!helper.rec.kinds().includes('endTurnNudge'));
-  await helper.session.end();
 });
 
 test('a refused end_turn still counts as missing, and a session without end_turn is never sent back', async () => {
@@ -2082,5 +2012,22 @@ test('Codex Fast uses the one-turn override and leaves the thread tier alone', a
     complete(h, id);
     await waitFor(() => h.rec.results().length === (id === 'first' ? 1 : 2));
   }
+  await h.session.end();
+});
+
+test('a host upgrade disables only the old connectors registration in this Codex session', async () => {
+  const h = await open({ deps: {
+    replaceGateway: () => true,
+    mcpServers: () => ({ threadbear_shared: { kind: 'http', url: 'https://host.example.test/mcp' } }),
+  } });
+  const read = await h.conn.request('config/read');
+  h.conn.respond(read.id, { config: { mcp_servers: { connectors: { url: 'https://host.example.test/mcp' }, other: {} } } });
+  const req = await h.conn.request('thread/start');
+  const config = req.params.config as Record<string, unknown>;
+  assert.equal(config['mcp_servers.connectors.enabled'], false);
+  assert.equal(config['mcp_servers.other.enabled'], undefined);
+  assert.equal(config['mcp_servers.threadbear_shared.url'], 'https://host.example.test/mcp');
+  h.conn.respond(req.id, threadResult('th-1'));
+  await waitFor(() => h.rec.kinds().includes('session'));
   await h.session.end();
 });

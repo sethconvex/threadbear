@@ -150,13 +150,12 @@ export function isFolderPrivate(dir: string | undefined, isPrivateFolder?: (cwd:
 
 /** Whether a thread may participate in cross-thread matching or relays. */
 export function isEligibleSiblingRecord(
-  rec: Pick<ThreadRecord, 'title' | 'cwd' | 'outside' | 'outsideAt' | 'wasPrivate' | 'confined' | 'copied' | 'sample' | 'coordinatorHelperFor' | 'handoff' | 'moved'>,
+  rec: Pick<ThreadRecord, 'title' | 'cwd' | 'outside' | 'outsideAt' | 'wasPrivate' | 'confined' | 'copied' | 'sample' | 'handoff' | 'moved'>,
   isPrivateFolder?: (cwd: string) => boolean,
 ): boolean {
   if (!rec.title?.trim()) return false;
-  if (rec.outside || rec.outsideAt || rec.wasPrivate || rec.confined || rec.copied || rec.sample || rec.coordinatorHelperFor) return false;
+  if (rec.outside || rec.outsideAt || rec.wasPrivate || rec.confined || rec.copied || rec.sample) return false;
   if (rec.title.startsWith('Review:')) return false;
-  if (rec.title.endsWith(' coordinator') || /(?:^|[/\\])coordinators(?:[/\\]|$)/.test(rec.cwd)) return false;
   if (isFolderPrivate(rec.cwd, isPrivateFolder)) return false;
   if (isFolderPrivate(rec.handoff?.fromCwd, isPrivateFolder)) return false;
   if (isFolderPrivate(rec.moved?.fromCwd, isPrivateFolder)) return false;

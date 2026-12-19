@@ -6,6 +6,9 @@ import type { WaitState } from './wait-state.ts';
 
 export const PROTOCOL_VERSION = 1;
 
+// The existing note row carries only text. The relay restores this one as an error.
+export const MISSING_LOGIN_PREFIX = 'Login unavailable on ';
+
 // cursor, opencode and grok run over ACP (adapters/acp/); each turns up as a
 // login only where its CLI is installed and logged in (adapters/acp/agents.ts).
 export type Provider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'grok' | 'antigravity';
@@ -323,8 +326,6 @@ export type ThreadSummary = {
   // it's still archived by Threadbear (docs/protocol/threads.md, "Inbox guess").
   quietlyArchived?: { at: string; why: string };
   starredAt?: string; // in the Starred section above the Inbox, unless archived
-  /** This thread coordinates the project; absent for ordinary threads. */
-  coordinatorProjectId?: string;
   preview: string;
   lastSeq: number;
   lastSeenSeq: number;
@@ -398,9 +399,11 @@ export type ThreadSummary = {
 // unmerged: work it pushed to a branch (an open PR) that isn't on the
 // remote's default branch. scheduled: a schedule that will message it
 // again (at: when), which doesn't stop an archive. Clients show any other
-// kind as its text.
+// kind as its text. An unmerged one naming an open PR also has url (the
+// PR's address), label (the chip's words, "<repo> #59") and after (the
+// words after the chip); text is still the whole line. Not sent to Convex.
 type LooseEndKind = 'unlanded' | 'uncommitted' | 'unpushed' | 'unmerged' | 'thread' | 'running' | 'scheduled';
-export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string };
+export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string; url?: string; label?: string; after?: string };
 
 export type ShareAccess = 'off' | 'link';
 
@@ -500,8 +503,9 @@ export type ProjectIcon = {
   image?: ImageRef; // a copy in the runner's data dir, at most 256 px
   symbol?: string; // an SF Symbol name, when there's no picture
   from?: string; // the file the picture was copied from
-  // librarian: found by itself and kept up to date; mike or agent: chosen,
-  // and left alone until set back to automatic.
+  // librarian: found by itself and kept up to date; mike: chosen, and left
+  // alone until set back to automatic; agent: the same until the repo gets
+  // a new icon of its own (docs/protocol/projects.md, "Icons").
   by: ProjectMaker;
   updatedAt: string;
 };
@@ -827,7 +831,7 @@ type CodexTurnUsage = {
 // window went in as its file path).
 // marks: Mike's own marks on the pictures,
 // each placed by a [Mark N] marker in reply.
-export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
+export type ReviewDraft = { noneFor?: string[]; later?: string[]; pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
 
 // Marks on a picture (docs/protocol/events.md
 // "Marks: the canvas"). box: x0, y0, x1, y1 as fractions of the picture
@@ -859,7 +863,7 @@ export type DesignReview = {
   // image is the option's first shot, kept for clients that only show one.
   // shots, when given, is every shot in order, image included. url: the
   // option running live, to open beside the pictures.
-  options: { id: string; title: string; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
+  options: { id: string; title: string; question?: string; suggested?: boolean; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
   status: 'pending' | 'answered' | 'cancelled' | 'superseded';
   revision: number;
   createdAt: string;
@@ -972,8 +976,6 @@ export type EventBody =
       errorKind?: TurnErrorKind;
       needs?: NeedsWho;
       asks?: OpenAsk[];
-      // The earlier card this coordinator wake carried forward, with its ticks.
-      carriedAsks?: { seq: number; ticked?: number[] };
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
       // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
@@ -999,7 +1001,7 @@ export type EventBody =
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
   | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
   | {
@@ -1044,14 +1046,27 @@ export type NeedsWho = 'you' | 'nothing';
 // the options' order ("" for none); the card draws them under the labels.
 // optionBuilt: likewise, where an option's work is already built (a folder,
 // branch or link), so the card shows picking it is a swap, not new work.
-export type Ask = { action: string; taskId?: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: AskLink[] };
+export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: AskLink[]; rule?: AskRule };
+// A rule ask's change in parts (rule-cards.ts), for an app that draws it in
+// a block of its own rather than as the ask's words, which say the same:
+// the question, the rule line taken out and the lines put in. Each is drawn
+// as plain text, never Markdown. Only the runner makes one. It goes to the
+// backend too (API 150), for another Mac; the phone and the website still
+// draw the words.
+export type AskRule = { title: string; remove?: string[]; add?: string[] };
 // Somewhere to go to do or judge an ask: a web page, or a file or folder
 // on this Mac (an absolute or ~ path). The app shows each as a button.
 export type AskLink = { title: string; url: string };
 // Which of the open card's asks a message answers, and how, so the app
 // can show the answers as answers rather than as text Mike wrote. The
 // agent only ever sees the message's text.
-export type AskAnswer = { action: string; answer: string };
+// `rule`: the parts of a rule card the app drew in place of its words, as
+// sent with the answer (threads.send), so the runner can check them against
+// the proposal before the answer does anything. `extras`: the app drew more
+// of the ask than its words (or parts) and buttons (a reason, a note under a
+// button, a link), which a rule card has none of. Neither is stored with the message.
+// `options`: the buttons it drew for the ask.
+export type AskAnswer = { action: string; answer: string; options?: string[]; rule?: AskRule; extras?: true };
 export type OpenAsk = Ask & { ticked?: true };
 
 export type PersistedEvent = Envelope & EventBody;

@@ -13,11 +13,14 @@
 // folder: once you've said yes, its patches load as they are, and the
 // versions your edits, a Full access agent's or a pull bring load too,
 // without asking again (patch-repos.ts). What keeps that safe is that
-// nothing below Full access can write a `.threadbear` folder: an agent's
-// edit tools are refused there and Claude's sandbox denies its shell the
-// same (code-writes.ts, inPatchFolder), and where that can't hold
-// (patch-exposure.ts), a folder changed while it couldn't waits for you
-// again ("changed"), as does a worktree moved in from another Mac.
+// an agent's edit tools below Full access are refused there (code-writes.ts,
+// inPatchFolder), and in Auto Claude's classifier is told not to write one.
+// Where more could (patch-exposure.ts), a folder changed while it could
+// waits for you again ("changed"), as does a worktree moved in from
+// another Mac. A Claude shell below Full on a Mac isn't one of those
+// windows: since Threadbear stopped sending Claude a sandbox (Mike, 17 Dec
+// 2026) it can write one unnoticed, part of the same-user gap SECURITY.md
+// accepts.
 //
 // A patch may import only files inside its own `.threadbear/` folder and
 // Node's built-ins (patch-imports.ts), as anything else is a file any
@@ -1599,7 +1602,7 @@ function scriptsOf(entry: PatchHash): Script[] {
 
 // The `.threadbear` folder a patch file is in, by real path, or why it
 // can't be loaded: the folder and its `patches` must be named exactly so on
-// disk (a `.Threadbear` the sandbox's deny wouldn't match), not be a link
+// disk (a `.Threadbear` the edit guard's match on the name could miss), not be a link
 // to a folder named otherwise, and the patch file must really be inside
 // it, as one file with no other name (a hard link) anywhere.
 export function patchFolderOf(file: string): { dir: string } | { problem: string } {
@@ -2213,9 +2216,10 @@ function ownFolder(named: string, dir: string): boolean {
 }
 
 // Whether `p`'s last name is spelt on disk exactly so, case included: on a
-// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, but the
-// sandbox's write deny matches the name as spelt, so a folder spelt
-// another way is one an agent below Full access could have made.
+// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, and a
+// folder spelt another way is one a check on the name as spelt (a
+// sandbox's write deny, once) could have let an agent below Full access
+// make.
 function spelledOnDisk(p: string): boolean {
   try {
     return fs.readdirSync(path.dirname(p)).includes(path.basename(p));

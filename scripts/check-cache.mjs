@@ -208,14 +208,16 @@ const PLATFORM = `platform ${process.platform} ${process.arch}`;
 // a pass is never recorded under "no version".
 function toolVersion(treeFile, args, root) {
   const tool = args.some((a) => /(^|\/)cargo$/.test(a)) ? 'cargo'
-    : args.some((a) => /(^|\/)swift$/.test(a)) ? 'swift' : args.includes('npm') ? 'npm' : '';
+    : args.some((a) => /(^|\/)swift$/.test(a)) ? 'swift'
+    : args.some((a) => /(^|\/)xcodebuild$/.test(a)) ? 'xcodebuild' : args.includes('npm') ? 'npm' : '';
   if (!tool) return '';
   const memo = path.join(path.dirname(treeFile), `${tool}-version`);
   try { return fs.readFileSync(memo, 'utf8'); } catch {}
   let cargo = args.find((a) => /(^|\/)cargo$/.test(a));
   if (cargo && /(^|\/)shared-cargo\/cargo$/.test(cargo)) cargo = process.env.THREADBEAR_SHARED_CARGO_REAL || 'cargo';
   const cmd = tool === 'cargo' ? [cargo, ['--version', '--verbose']]
-    : tool === 'swift' ? ['swift', ['--version']] : ['npm', ['--version']];
+    : tool === 'swift' ? ['swift', ['--version']]
+    : tool === 'xcodebuild' ? ['xcodebuild', ['-version']] : ['npm', ['--version']];
   const cwd = tool === 'cargo' && root && fs.existsSync(path.join(root, 'desktop')) ? path.join(root, 'desktop') : path.dirname(treeFile);
   const env = { ...process.env, RUSTUP_AUTO_INSTALL: '0' };
   const r = spawnSync(cmd[0], cmd[1], { encoding: 'utf8', cwd, env });

@@ -40,8 +40,29 @@ impl TaskViewMode {
 #[derive(Clone, Debug)]
 pub(crate) enum TaskMenuAction {
     OpenTask(String),
+    /// A row's right-click Open: the drawer, on either Tasks view.
+    OpenRow {
+        project_id: String,
+        task_id: String,
+    },
+    /// A row's right-click thread line, as the drawer's thread button.
+    Discuss {
+        project_id: String,
+        task_id: String,
+    },
+    /// Copies the words to the clipboard (a title, `#12`).
+    Copy(String),
+    /// A row's right-click Delete…: asks, then deletes it for good.
+    Delete {
+        project_id: String,
+        task_id: String,
+    },
     SortProjects(crate::task_workspace::ProjectSort),
     FilterProjects(crate::task_workspace::ProjectFilter),
+    SortTasks(threadbear_core::task_view::TaskSort),
+    GroupTasks(threadbear_core::task_view::TaskGroup),
+    LayTasksOut(threadbear_core::task_calendar::TaskLayout),
+    ToggleShown(crate::task_workspace::Shown),
     ToggleProject {
         project_id: String,
         task_id: String,
@@ -118,8 +139,10 @@ pub(crate) struct TasksState {
     pub(crate) on: bool,
     pub(crate) workspace: bool,
     pub(crate) page: crate::task_workspace::Workspace,
+    /// The Tasks button's right-click popover (`task_badge.rs`).
+    pub(crate) badge_popover: Option<FocusHandle>,
     // Secondary project views never duplicate the authoritative storage groups.
-    memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
+    pub(crate) memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
@@ -144,7 +167,8 @@ pub(crate) struct TasksState {
     pub(crate) title_edit: Option<TaskTitleEdit>,
     pub(crate) details_edit: Option<TaskDetailsEdit>,
     pub(crate) custom_list_input: Option<(String, Entity<InputState>, Subscription)>,
-    pub(crate) due_input: Option<(String, Entity<InputState>, Subscription)>,
+    pub(crate) due_picker: Option<crate::due_calendar::DuePicker>,
+    pub(crate) due_closed_outside: crate::due_calendar::ClosedOutside,
     pub(crate) link_input: Option<(String, Entity<InputState>, Subscription)>,
     pub(crate) subtask_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Resolution-note fields for open questions.
@@ -155,6 +179,9 @@ pub(crate) struct TasksState {
     pub(crate) last_undo: Option<TaskUndo>,
     next_undo: u64,
     pub(crate) generation: u64,
+    /// Each thread's most pressing open task, for the Inbox's rows and its
+    /// Priority first order (inbox_priority.rs), and what it was built from.
+    pub(crate) thread_index: crate::inbox_priority::ThreadIndexCache,
     list_generation: u64,
     updated_during_load: HashSet<String>,
     optimistic_during_load: HashMap<String, ProjectTask>,
@@ -1061,7 +1088,7 @@ impl Threadbear {
             self.tasks.title_edit = None;
             self.tasks.details_edit = None;
             self.tasks.custom_list_input = None;
-            self.tasks.due_input = None;
+            self.tasks.due_picker = None;
             self.tasks.link_input = None;
             self.tasks.drawer_scroll.set_offset(Point::default());
         }
@@ -1082,7 +1109,7 @@ impl Threadbear {
         self.tasks.title_edit.is_some()
             || self.tasks.details_edit.is_some()
             || self.tasks.custom_list_input.is_some()
-            || self.tasks.due_input.is_some()
+            || self.tasks.due_picker.is_some()
             || self.tasks.link_input.is_some()
     }
 
@@ -1183,7 +1210,50 @@ impl Threadbear {
                 self.save_settings_soon(cx);
                 cx.notify();
             }
+            TaskMenuAction::SortTasks(sort) => {
+                self.settings.saved.task_sort = Some(sort);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::GroupTasks(group) => {
+                self.settings.saved.task_group = Some(group);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::LayTasksOut(layout) => {
+                self.settings.saved.task_layout = Some(layout);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::ToggleShown(shown) => {
+                let saved = &mut self.settings.saved;
+                let switch = match shown {
+                    crate::task_workspace::Shown::Closed => &mut saved.task_show_closed,
+                    crate::task_workspace::Shown::SubtaskRows => &mut saved.task_subtask_rows,
+                    crate::task_workspace::Shown::AgentAdded => &mut saved.task_hide_agent_added,
+                };
+                *switch = Some(!switch.unwrap_or(false));
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
             TaskMenuAction::OpenTask(id) => self.open_workspace_task(&id, window, cx),
+            TaskMenuAction::OpenRow {
+                project_id,
+                task_id,
+            } => self.select_project_task(&project_id, Some(task_id), cx),
+            TaskMenuAction::Discuss {
+                project_id,
+                task_id,
+            } => {
+                if let Some(task) = self.task_for(&project_id, &task_id) {
+                    self.discuss_project_task(&project_id, &task, window, cx);
+                }
+            }
+            TaskMenuAction::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            TaskMenuAction::Delete {
+                project_id,
+                task_id,
+            } => self.ask_delete_task(&project_id, &task_id, window, cx),
             TaskMenuAction::ToggleProject {
                 project_id,
                 task_id,
@@ -1286,6 +1356,9 @@ impl Threadbear {
                 project_id,
                 task_id,
             } => {
+                // From a row's right-click the name box is in the drawer,
+                // so the drawer opens on the task first.
+                self.select_project_task(&project_id, Some(task_id.clone()), cx);
                 self.start_custom_task_list(&project_id, &task_id, window, cx);
             }
             TaskMenuAction::SetOwner {
@@ -2006,6 +2079,7 @@ impl Threadbear {
                 let is_selected = selected_id.as_deref() == Some(task.id.as_str());
                 let pid = task.project_id.clone();
                 let tid = task.id.clone();
+                let (menu_pid, menu_id) = (pid.clone(), tid.clone());
                 let closed = task.state.closed();
                 let run_badge = self.task_run_badge(&task);
                 col = col.child(
@@ -2083,12 +2157,16 @@ impl Threadbear {
                             ),
                         format!("Inspect #{} ({})", task.number, row_status.heading()),
                     )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            let next = if is_selected { None } else { Some(tid.clone()) };
-                            this.select_project_task(&pid, next, cx);
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let next = if is_selected { None } else { Some(tid.clone()) };
+                        this.select_project_task(&pid, next, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_task_row_menu(&menu_pid, &menu_id, ev.position, window, cx);
+                        }),
+                    ),
                 );
             }
             board = board.child(col);
@@ -2178,7 +2256,11 @@ impl Threadbear {
         })
     }
 
-    fn render_page_task_undo(&self, undo: &TaskUndo, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_page_task_undo(
+        &self,
+        undo: &TaskUndo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let link = style::link_text(cx);
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
@@ -2320,7 +2402,7 @@ impl Threadbear {
                 .id(SharedString::from(format!("task-tick-{}", task.id)))
                 .flex_none()
                 .cursor_pointer()
-                .child(status_icon(status, cx)),
+                .child(status_or_filling(task, status, cx)),
             if pending {
                 "Adding it"
             } else if closed {
@@ -2353,6 +2435,7 @@ impl Threadbear {
         let removed_color = style::removed_text(cx);
         let select_pid = task.project_id.clone();
         let select_id = task.id.clone();
+        let (menu_pid, menu_id) = (task.project_id.clone(), task.id.clone());
 
         let kind_mark = if task.is_question() {
             Some(("questionmark.circle", style::needs_you(cx)))
@@ -2397,6 +2480,7 @@ impl Threadbear {
                     .truncate()
                     .text_size(px(style::size::LABEL))
                     .when(closed, |s| s.text_color(faint).line_through())
+                    .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
             )
             .child(
@@ -2461,6 +2545,12 @@ impl Threadbear {
                     this.select_project_task(&select_pid, next, cx);
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_task_row_menu(&menu_pid, &menu_id, ev.position, window, cx);
+                }),
+            )
             .into_any_element()
     }
 
@@ -2664,6 +2754,46 @@ pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
         Status::Waiting | Status::Todo | Status::Dropped => style::faint_text(cx),
         Status::Done => style::added_text(cx),
     }
+}
+
+/// A grey bar pulsing where a value will go while the runner's model fills
+/// it in (`ProjectTask::auto_filling`), as the sidebar's loading rows do.
+/// `look` is `filling_look(cx)`, taken before any closure that draws one.
+pub(crate) fn filling_bar(
+    id: impl Into<ElementId>,
+    width: f32,
+    (color, still): (Hsla, bool),
+) -> AnyElement {
+    let bar = div()
+        .flex_none()
+        .w(px(width))
+        .h(px(14.))
+        .rounded(px(5.))
+        .bg(color);
+    if still {
+        return bar.into_any_element();
+    }
+    bar.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1400))
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |el, delta| el.opacity(1. - delta * 0.6),
+    )
+    .into_any_element()
+}
+
+/// The bar's colour, and whether it holds still (Reduce motion).
+pub(crate) fn filling_look(cx: &App) -> (Hsla, bool) {
+    (style::primary_opacity(cx, 0.09), cx.reduce_motion())
+}
+
+/// The status mark, or a small turning arc while the model fills it in.
+pub(crate) fn status_or_filling(task: &ProjectTask, status: Status, cx: &App) -> AnyElement {
+    if task.auto_filling.is_empty() || task.state.closed() {
+        return status_icon(status, cx);
+    }
+    crate::spinner::TurningArc::new(12., style::secondary_text(cx)).into_any_element()
 }
 
 /// A task's status as a small mark: an empty ring to do, a half-filled one in

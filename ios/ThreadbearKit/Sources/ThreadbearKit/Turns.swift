@@ -484,6 +484,17 @@ public struct AskAnswer: Codable, Sendable, Hashable {
         return body
     }
 
+    /// A follow-up row as its words: each Markdown link as its words (the
+    /// Mac draws a PR, thread or task link as a chip), never the raw
+    /// `[words](address)`. Escaped brackets in the words come back.
+    public static func linkWords(_ text: String) -> String {
+        guard text.contains("](") else { return text }
+        let link = /!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)/
+        return text.replacing(link) { match in
+            String(match.1).replacing("\\[", with: "[").replacing("\\]", with: "]")
+        }
+    }
+
     /// The picked asks as answers, in the card's order.
     public static func answers(asks: [PhoneAsk], picks: [Int: Int]) -> [(index: Int, answer: AskAnswer)] {
         asks.enumerated().compactMap { i, ask in

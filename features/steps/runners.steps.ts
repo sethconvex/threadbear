@@ -58,6 +58,13 @@ Then('Settings › Runners shows {string} under {string}', async function (this:
   await this.until(`"${line}" under ${name}`, (d) => under(d, name)?.includes(line));
 });
 
+Then('Settings › Runners no longer shows {string} under {string}', async function (this: ThreadbearWorld, line: string, name: string) {
+  await this.until(`no "${line}" under ${name}`, (d) => {
+    const lines = under(d, name);
+    return lines !== undefined && !lines.includes(line);
+  });
+});
+
 Then('Settings › Runners shows no figures under {string}', async function (this: ThreadbearWorld, name: string) {
   await this.until(`no figures under ${name}`, (d) => {
     const lines = under(d, name);
@@ -108,6 +115,26 @@ Given('the runner holds shared logins', async function (this: ThreadbearWorld) {
 
 When('the runner lets the shared logins through', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'releaseShares', params: {} });
+});
+
+// Get this Mac's memory: the mock holds the switch until let through, so its
+// in-progress state can be looked at, and refuses the next one when told to.
+Given('the runner holds the memory switch', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'holdMemory', params: {} });
+});
+
+When('the runner lets the memory switch through', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'releaseMemory', params: {} });
+});
+
+When('the runner refuses the next memory switch', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'refuseMemory', params: {} });
+});
+
+// Its key revoked from somewhere else (`tb runner revoke`) while its card is
+// open: this Mac's runner no longer lists a switch for it, and refuses one.
+When("mac-mini's runner key is revoked elsewhere", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'revokeMemoryRunner', params: {} });
 });
 
 // Experiment runnerScreens: this Mac's screen up, as its next heartbeat would

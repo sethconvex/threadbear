@@ -18,7 +18,6 @@ type Limited = 'ask' | 'plan' | 'auto';
 // `live`: what its agent has now, when a turn that started with more is still running.
 type FakeThread = { title: string; permissionMode?: PermissionMode; live?: PermissionMode; outside?: { source: string } };
 type FakeSchedule = { id: string; title: string; threadId?: string; permissionMode?: PermissionMode; defaultMode?: PermissionMode; check?: string; paused?: boolean };
-type Coordinators = NonNullable<CallerGateDeps['runner']['coordinators']>;
 
 const MODES = ['full', 'auto', 'ask', 'plan'] as const;
 const LIMITED = ['ask', 'plan', 'auto'] as const;
@@ -54,7 +53,7 @@ function threads(): Record<string, FakeThread> {
   return all;
 }
 
-function world(w: { threads?: Record<string, FakeThread>; schedules?: FakeSchedule[] | null; remote?: CallerGateDeps['remote']; coordinators?: Coordinators; images?: false } = {}) {
+function world(w: { threads?: Record<string, FakeThread>; schedules?: FakeSchedule[] | null; remote?: CallerGateDeps['remote']; images?: false } = {}) {
   const all = { ...threads(), ...w.threads };
   const taken: { by: string; images: unknown }[] = [];
   const released: unknown[] = [];
@@ -64,7 +63,6 @@ function world(w: { threads?: Record<string, FakeThread>; schedules?: FakeSchedu
       has: (id) => Object.hasOwn(all, id),
       get: (id) => all[id]!,
       accessOf: (id) => all[id]!.live ?? all[id]!.permissionMode ?? 'full',
-      ...(w.coordinators ? { coordinators: w.coordinators } : {}),
     },
     ...(w.remote ? { remote: w.remote } : {}),
     ...(w.images === false
@@ -128,9 +126,9 @@ function refused(call: () => unknown, says: RegExp | string, what = ''): void {
 const READS = [
   'auth', 'auth.whoami', 'hello', 'threads.list', 'threads.search', 'threads.events', 'threads.subscribe', 'threads.unsubscribe', 'threads.subagent',
   'threads.highlights', 'prWatch.list', 'threads.commands', 'threads.contextUsage', 'buttons.list', 'reviews.list', 'reviews.get', 'pools.list',
-  'schedules.list', 'schedules.preview', 'runners.list', 'runners.stats', 'remoteThreads.list', 'projects.list', 'projects.get', 'coordinators.list',
-  'coordinators.get', 'instructions.get', 'librarian.status', 'settings.get', 'starredModels.get', 'userPrefs.get', 'runner.status', 'upstream.status',
-  'clis.list', 'connectors.status', 'plugins.list', 'usage.stats', 'media.import',
+  'schedules.list', 'schedules.preview', 'runners.list', 'runners.stats', 'remoteThreads.list', 'projects.list', 'projects.get',
+  'instructions.get', 'librarian.status', 'settings.get', 'starredModels.get', 'userPrefs.get', 'runner.status', 'upstream.status',
+  'clis.list', 'connectors.status', 'connectors.serviceStatus', 'plugins.list', 'usage.stats', 'media.import',
 ];
 
 test('the reads, and only these, are open to every thread as they are asked: any mode, held back by an email, or one the runner no longer has', () => {
@@ -142,6 +140,16 @@ test('the reads, and only these, are open to every thread as they are asked: any
       assert.deepEqual(gate.check(caller, method, { threadId: THEM.full, path: '/tmp/x.png' }), { threadId: THEM.full, path: '/tmp/x.png' }, `${caller} ${method}`);
     }
   }
+});
+
+test("a connection's app keys: Auto and Full may save them, as the thread they are, never another; Ask, Plan and a held thread may not", () => {
+  const { gate } = world();
+  for (const m of ['full', 'auto'] as const) {
+    assert.deepEqual(gate.check(ME[m], 'connectors.saveClient', { id: 'slack', secretFile: '/s', byThread: THEM.full }), { id: 'slack', secretFile: '/s', byThread: ME[m] }, m);
+  }
+  for (const m of ['ask', 'plan'] as const) refused(() => gate.check(ME[m], 'connectors.saveClient', { id: 'slack' }), /saving a connection's app keys needs the user's OK/, m);
+  refused(() => gate.check(HELD, 'connectors.saveClient', { id: 'slack' }), OUTSIDE_KEY_REFUSED);
+  refused(() => gate.check(GONE, 'connectors.saveClient', { id: 'slack' }), /can only read/);
 });
 
 test('auth.whoami says which thread, its mode now, and whether it is limited', () => {
@@ -159,12 +167,6 @@ test('auth.whoami says which thread, its mode now, and whether it is limited', (
 
 // ---- the user's alone ------------------------------------------------------
 
-const COORDINATOR_ACTIONS = [
-  'coordinators.pause', 'coordinators.answer', 'coordinators.closeLoop', 'coordinators.reopenLoop', 'coordinators.replyLoop', 'coordinators.addWorkItem',
-  'coordinators.updateWorkItem', 'coordinators.removeWorkItem', 'coordinators.answerDecision', 'coordinators.postponeTask', 'coordinators.markTaskDone',
-  'coordinators.closeTask', 'coordinators.reopenTask', 'coordinators.addToCoordinator',
-];
-
 // Refused to every thread's key, Full access too, and each says where the user does it.
 const USERS_ALONE: [method: string, params: Params, says: RegExp][] = [
   ['artifacts.manage', { artifactId: 'a1', visibility: 'public' }, /Publish in the HTML preview/],
@@ -176,11 +178,11 @@ const USERS_ALONE: [method: string, params: Params, says: RegExp][] = [
   ['artifacts.list', {}, /Live pages list is kept in Threadbear/],
   ['artifacts.recordOpen', { path: '/tmp/a.html' }, /Live pages list is kept in Threadbear/],
   ['artifacts.forget', { id: 'a'.repeat(64) }, /Live pages list is kept in Threadbear/],
-  ...COORDINATOR_ACTIONS.map((m): [string, Params, RegExp] => [m, { projectId: 'p1' }, /user's to do from the project home/]),
   ['threads.warm', { cwd: '/tmp' }, /the app's to do/],
   ['runner.reinstall', {}, /Reinstall now/],
   ['accounts.yearToken', { accountId: 'claude-3' }, /year-long token is the user's/],
   ['runners.shareLogins', { runnerId: 'bruce', on: true }, /logins with another runner is the user's/],
+  ['runners.setMemoryAccess', { runnerId: 'bruce', on: true }, /computers get this Mac's memory is the user's/],
   ['screen.set', { on: true }, /runner's screen is the user's/],
   ['screen.open', {}, /runner's screen is the user's/],
   ['screen.approve', {}, /runner's screen is the user's/],
@@ -336,32 +338,6 @@ test("Full access: a move, a snooze or a mode change it makes is marked as an ag
   }
 });
 
-test('Full access: work handed to a coordinator is named as this thread, whatever the call says', () => {
-  const { gate } = world();
-  for (const method of ['coordinators.start', 'coordinators.addTask', 'coordinators.update']) {
-    assert.deepEqual(gate.check(ME.full, method, { projectId: 'p1', charter: 'x', fromThread: THEM.ask }), { projectId: 'p1', charter: 'x', fromThread: ME.full }, method);
-    assert.deepEqual(gate.check(ME.full, method, { projectId: 'p1' }), { projectId: 'p1', fromThread: ME.full }, method);
-  }
-});
-
-test("a coordinator's or its helper's own refusal is given at any access, for the call as it was made", () => {
-  const asked: [string, string, Params][] = [];
-  const { gate } = world({
-    coordinators: {
-      rpcRefusal: (threadId, method, p) => {
-        asked.push([threadId, method, p]);
-        return threadId === ME.full && method !== 'threads.search' ? 'This project coordinator is paused.' : undefined;
-      },
-    },
-  });
-  refused(() => gate.check(ME.full, 'threads.send', { threadId: THEM.ask, text: 'hi' }), 'This project coordinator is paused.');
-  refused(() => gate.check(ME.full, 'coordinators.start', { projectId: 'p1' }), 'This project coordinator is paused.');
-  assert.deepEqual(asked[0], [ME.full, 'threads.send', { threadId: THEM.ask, text: 'hi' }]);
-  assert.deepEqual(gate.check(ME.full, 'threads.search', { query: 'x' }), { query: 'x' });
-  // Nobody else's calls are touched.
-  assert.equal(gate.check(ME.auto, 'threads.send', { threadId: THEM.ask, text: 'hi' }).text, 'hi');
-});
-
 // ---- out of Plan first -----------------------------------------------------
 
 test('no thread takes one out of Plan first, at any access: itself, another, or one a draining runner has', () => {
@@ -404,7 +380,6 @@ test('a thread an email holds back only reads with its key, whatever its mode', 
       ['schedules.update', { scheduleId: 'sched-own', paused: true }],
       ['schedules.run', { scheduleId: 'sched-own' }],
       ['schedules.delete', { scheduleId: 'sched-own' }],
-      ['coordinators.start', { projectId: 'p1' }],
       ['threads.delete', { threadId: me }],
       ['something.addedLater', {}],
     ];
@@ -434,7 +409,6 @@ test("a thread an email holds back that a draining runner still has only reads w
         ['threads.update', { threadId: THEM.ask, title: 'x' }],
         ['schedules.create', { threadId: THEM.ask, text: 'x', at: '2030-01-01T00:00:00Z' }],
         ['schedules.run', { scheduleId: 'sched-free' }],
-        ['coordinators.start', { projectId: 'p1' }],
         ['something.addedLater', {}],
       ];
       for (const [method, p] of calls) refused(() => gate.check(KEPT, method, { ...p }), OUTSIDE_KEY_REFUSED, `${where} ${vouched} ${method}`);
@@ -466,7 +440,6 @@ test("a thread the runner doesn't have now only reads, though Ask is as low as m
       ['schedules.update', { scheduleId: 'sched-ask', paused: true }],
       ['schedules.run', { scheduleId: 'sched-ask' }],
       ['schedules.delete', { scheduleId: 'sched-ask' }],
-      ['coordinators.start', { projectId: 'p1' }],
       ['threads.delete', { threadId: THEM.ask }],
       ['something.addedLater', {}],
     ];
@@ -524,15 +497,6 @@ for (const mode of LIMITED) {
       const { message } = refusal(() => gate.check(me, method, { ...p }), method);
       assert.ok(message.startsWith(`${on}, so calling ${method} needs the user's OK.`), message);
       assert.match(message, /Ask them to do it in the app/, method);
-    }
-  });
-
-  test(`${mode}: starting or changing a project's coordinator points at update_project`, () => {
-    const { gate } = world();
-    for (const method of ['coordinators.start', 'coordinators.addTask', 'coordinators.update']) {
-      const { message } = refusal(() => gate.check(me, method, { projectId: 'p1' }), method);
-      assert.ok(message.startsWith(on), message);
-      assert.match(message, /Use the update_project tool, which asks them on a card/, method);
     }
   });
 
@@ -975,31 +939,6 @@ test("a thread lowered mid-turn goes by its saved mode, and still reaches itself
   assert.deepEqual(gate.check(LOWERED, 'threads.update', { threadId: LOWERED, title: 'x' }), { threadId: LOWERED, title: 'x', titleBy: 'agent', byAgent: true });
   assert.equal(gate.check(LOWERED, 'schedules.create', { threadId: LOWERED, text: 'x', at: '2030-01-01T00:00:00Z' }).ceiling, 'ask');
   refused(() => gate.check(LOWERED, 'threads.interrupt', { threadId: LOWERED }), /Just end the turn/);
-});
-
-// ---- messages to a coordinator ---------------------------------------------
-
-test("words a thread's key sends to a project's coordinator say which thread they are from", () => {
-  const coordinators: Coordinators = { rpcRefusal: () => undefined, projectForThread: (id) => (id === THEM.ask || id === THEM.full ? 'project-1' : undefined) };
-  const remote = draining([{ id: KEPT, title: 'Kept', permissionMode: 'full' }], { [KEPT]: 'full' });
-  const { gate } = world({ coordinators, remote, threads: { [ME.full]: { title: '  Deploy \n the   site ', permissionMode: 'full' } } });
-  const sent = gate.check(ME.full, 'threads.send', { threadId: THEM.full, text: 'The build is green.', answers: [{ askId: 'a1' }] });
-  assert.deepEqual(sent, { threadId: THEM.full, text: `${AGENT_MESSAGE_PREFIX}"Deploy the site" (caller-f)]\n\nThe build is green.`, notOwner: true });
-  assert.equal(sentByAgent(String(sent.text)), true);
-  // Below Full access too, to one no higher, and held to the sender's reach.
-  assert.deepEqual(gate.check(ME.auto, 'threads.send', { threadId: THEM.ask, text: 'Done.' }), { threadId: THEM.ask, text: `${AGENT_MESSAGE_PREFIX}"Caller auto" (caller-a)]\n\nDone.`, notOwner: true, ceiling: 'auto' });
-  // A thread this runner can't name (a draining runner's) is still said to be an agent.
-  assert.equal(gate.check(KEPT, 'threads.send', { threadId: THEM.ask, text: 'Done.' }).text, `${AGENT_MESSAGE_PREFIX}"Agent" (kept-thr)]\n\nDone.`);
-  // No words, no sender line.
-  for (const text of ['', undefined, 7]) assert.deepEqual(gate.check(ME.full, 'threads.send', { threadId: THEM.ask, ...(text === undefined ? {} : { text }) }), { threadId: THEM.ask, ...(text === undefined ? {} : { text }), notOwner: true }, JSON.stringify(text));
-  // To a thread that is no coordinator's, the words go as they are; so does a call that isn't a message.
-  assert.equal(gate.check(ME.full, 'threads.send', { threadId: THEM.auto, text: 'hi' }).text, 'hi');
-  assert.equal(gate.check(ME.auto, 'threads.send', { threadId: ME.auto, text: 'hi' }).text, 'hi');
-  assert.equal(gate.check(ME.full, 'threads.send', { text: 'hi' }).text, 'hi');
-  assert.deepEqual(gate.check(ME.full, 'threads.edit', { threadId: THEM.ask, seq: 1, text: 'hi' }), { threadId: THEM.ask, seq: 1, text: 'hi' });
-  // A runner with no coordinators changes nothing.
-  assert.equal(world().gate.check(ME.full, 'threads.send', { threadId: THEM.ask, text: 'hi' }).text, 'hi');
-  assert.equal(world({ coordinators: { rpcRefusal: () => undefined } }).gate.check(ME.full, 'threads.send', { threadId: THEM.ask, text: 'hi' }).text, 'hi');
 });
 
 // Mike, 11 Dec 2026: the hold after an email can be switched off, but only by

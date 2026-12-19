@@ -19,7 +19,7 @@ import { atomicWriteFileSync, isDirectory } from './fsutil.ts';
 import { safeEntryPath } from './move-pack.ts';
 import { cloneRepo } from './move-git.ts';
 import { isThreadIdShape } from './thread-id.ts';
-import { TOKEN_FILE } from './year-token.ts';
+import { getYearTokenPath } from './year-token.ts';
 import { git, realpath } from './worktrees.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 import { openSave, restoreSave, SAVE_MAX_BYTES } from './box-save.ts';
@@ -228,7 +228,7 @@ export async function exchangeBoot(o: { boot: BoxBoot; post: ActionPost; log: Lo
  * Otherwise the exchange, then the box key, runner id, thread id, thread
  * key and repo into the data dir's secrets (box.json, and convex-key as
  * any runner's key), and the login's token into claude-main's
- * threadbear-token.json, which the runner already passes to that login's
+ * protected token file, which the runner already passes to that login's
  * CLI (year-token.ts). Each 0600.
  */
 // `fresh`: this start traded the token, rather than finding what an
@@ -256,7 +256,7 @@ export async function bootBox(o: { boot: BoxBoot; home: string; claudeDir: strin
     save: got.save,
   };
   // box.json last: a start that finds it finds the rest written too.
-  writeBoxToken(o.claudeDir, got.claudeToken);
+  writeBoxToken(o.home, o.claudeDir, got.claudeToken);
   writePrivate(path.join(paths.secrets(o.home), 'convex-key'), got.boxKey + '\n');
   writeBoxSecrets(o.home, secrets);
   o.log.info('box: traded its boot token', { runnerId: got.runnerId, threadId: got.threadId, machineId: o.boot.machineId, restoring: Boolean(got.save) });
@@ -264,9 +264,10 @@ export async function bootBox(o: { boot: BoxBoot; home: string; claudeDir: strin
 }
 
 /** The login's token where the runner passes it to claude-main's CLI (year-token.ts), 0600. */
-export function writeBoxToken(claudeDir: string, token: string): void {
+export function writeBoxToken(home: string, claudeDir: string, token: string): void {
   if (!CLAUDE_TOKEN.test(token)) throw new Error("That isn't a setup token, so it wasn't written.");
-  writePrivate(path.join(claudeDir, TOKEN_FILE), JSON.stringify({ token, madeAt: new Date().toISOString() }) + '\n');
+  fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 });
+  writePrivate(getYearTokenPath(claudeDir, claudeDir, home), JSON.stringify({ token, madeAt: new Date().toISOString() }) + '\n');
 }
 
 // A newer cloud token's time, kept with the box's secrets (box-token.ts).

@@ -17,6 +17,7 @@
 use crate::app::Threadbear;
 use crate::file_edit::{FileEdit, SaveFile};
 use crate::file_find::{FindBar, FindNext, FindPrevious};
+use crate::file_patch::PatchPreview;
 use crate::file_watch::FolderWatch;
 use crate::files_store::FilePrefs;
 use crate::folders::Move;
@@ -156,6 +157,10 @@ impl OpenFile {
         self.edit.as_ref().map(|e| e.editor.clone())
     }
 
+    fn has_patch(&self) -> bool {
+        matches!(self.body, FileBody::Text { patch: Some(_), .. })
+    }
+
     /// Text this pane shows that can be worked on as text: Markdown or code
     /// that came whole and isn't too big (`TextFileView.shows`, `canEdit`).
     fn is_whole_text(&self) -> bool {
@@ -224,6 +229,7 @@ pub(crate) enum FileBody {
     /// is made at the next frame, as it needs a window.
     Text {
         editor: Option<Entity<EditorState>>,
+        patch: Option<std::rc::Rc<PatchPreview>>,
         text: Arc<str>,
         language: Option<&'static str>,
     },
@@ -540,6 +546,39 @@ impl Selectable for VisibilityLabel {
 
 impl DropdownMenu for VisibilityLabel {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileView {
+    Markdown(MarkdownView),
+    Unified,
+    Raw,
+}
+
+impl FileView {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.title(),
+            Self::Unified => "Unified",
+            Self::Raw => "Raw",
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.tip(),
+            Self::Unified => "Showing changes by file. Pick Raw to see the patch text.",
+            Self::Raw => "Showing the patch text. Pick Unified to see changes by file.",
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.symbol(),
+            Self::Unified => "doc.richtext",
+            Self::Raw => "chevron.left.forwardslash.chevron.right",
+        }
+    }
+}
+
 /// The label of the bar's Preview/Markdown menu (`MarkdownViewMenu`): its
 /// pick and a small chevron, grey until the pointer's on it, then a rounded
 /// fill behind.
@@ -668,11 +707,13 @@ impl SidePane {
         self.preview_opened += 1;
         let opened = self.preview_opened;
         let title = title.unwrap_or_else(|| core::last_component(path).to_owned());
-        let editing = here
-            && threadbear_core::text_file::MarkdownView::opens_raw(
-                path,
-                self.files.prefs.markdown_view,
-            );
+        // A line link addresses the patch source, not either side of the diff.
+        let editing = (lines.is_some() && core::code_language(path) == Some("diff"))
+            || here
+                && threadbear_core::text_file::MarkdownView::opens_raw(
+                    path,
+                    self.files.prefs.markdown_view,
+                );
         self.file_panels.insert(
             panel_id.clone(),
             FilePanelMeta {
@@ -1971,12 +2012,35 @@ impl SidePane {
             (
                 FileBody::Text { text, language, .. },
                 Some(FileBody::Text {
-                    editor, text: was, ..
+                    editor,
+                    patch,
+                    text: was,
+                    ..
                 }),
-            ) if text == *was => FileBody::Text {
-                editor: editor.clone(),
+            ) if text == *was
+                && read.truncated == previous.as_ref().is_some_and(|f| f.truncated) =>
+            {
+                FileBody::Text {
+                    editor: editor.clone(),
+                    patch: patch.clone(),
+                    text,
+                    language,
+                }
+            }
+            // Parse only after checking for unchanged text. Reuse the old
+            // scroll position, file folds and Find target on a no-op reload.
+            (
+                FileBody::Text {
+                    text,
+                    language: Some("diff"),
+                    ..
+                },
+                _,
+            ) if !read.truncated => FileBody::Text {
+                patch: PatchPreview::parse(&text, cx),
+                editor: None,
                 text,
-                language,
+                language: Some("diff"),
             },
             // New words on the same page: read again where it was.
             (FileBody::Markdown { text, doc: fresh }, Some(FileBody::Markdown { doc, .. })) => {
@@ -2101,6 +2165,7 @@ impl SidePane {
         let language = core::code_language(path).filter(|_| text.len() < HIGHLIGHT_LIMIT);
         // The editor is made at the next frame, with a window (render_file).
         FileBody::Text {
+            patch: None,
             editor: None,
             text,
             language,
@@ -2189,22 +2254,26 @@ impl SidePane {
         row
     }
 
-    /// `MarkdownViewMenu`: Preview or Markdown, the pick remembered for the
-    /// next Markdown file, drawn in BearDock's bar for `panel_id`.
-    pub(crate) fn markdown_menu_for(
+    /// The file tab's view menu. A patch always starts in Unified, independent
+    /// of the preference for Markdown pages.
+    fn file_view_menu_for(
         &self,
         panel_id: &str,
         editing: bool,
         p: Palette,
-        cx: &App,
         side: WeakEntity<SidePane>,
     ) -> AnyElement {
-        let _ = cx;
-        let showing = if editing {
-            MarkdownView::Markdown
+        let views = if self
+            .files
+            .open
+            .get(panel_id)
+            .is_some_and(OpenFile::has_patch)
+        {
+            [FileView::Unified, FileView::Raw]
         } else {
-            MarkdownView::Preview
+            MarkdownView::ALL.map(FileView::Markdown)
         };
+        let showing = views[usize::from(editing)];
         let tip = showing.tip();
         let panel_key = panel_id.to_owned();
         if crate::popup_host::supported() {
@@ -2239,7 +2308,7 @@ impl SidePane {
                         window,
                         cx,
                         move |mut menu: PopupMenu, _, _| {
-                            for view in MarkdownView::ALL {
+                            for view in views {
                                 let (side, panel_key) = (side.clone(), panel_key.clone());
                                 let item = PopupMenuItem::new(view.title())
                                     .checked(view == showing)
@@ -2250,7 +2319,7 @@ impl SidePane {
                                             let _ =
                                                 owner_handle.update(cx, |_, owner_window, cx| {
                                                     side.update(cx, |this, cx| {
-                                                        this.pick_markdown_view_for(
+                                                        this.pick_file_view_for(
                                                             &panel_key,
                                                             view,
                                                             owner_window,
@@ -2284,14 +2353,14 @@ impl SidePane {
         )
         .dropdown_menu(move |menu: PopupMenu, _, _| {
             let mut menu = menu;
-            for view in MarkdownView::ALL {
+            for view in views {
                 let (side, panel_key) = (side.clone(), panel_key.clone());
                 let item = PopupMenuItem::new(view.title())
                     .checked(view == showing)
                     .icon(icons::symbol(view.symbol()))
                     .on_click(move |_, window, cx| {
                         side.update(cx, |this, cx| {
-                            this.pick_markdown_view_for(&panel_key, view, window, cx)
+                            this.pick_file_view_for(&panel_key, view, window, cx)
                         })
                         .ok();
                     });
@@ -2302,18 +2371,22 @@ impl SidePane {
         holder.child(menu).into_any_element()
     }
 
-    /// A pick from the Markdown menu: this file panel shows that way, and so
-    /// does the next Markdown file opened (`MarkdownView.current`).
-    pub(crate) fn pick_markdown_view_for(
+    fn pick_file_view_for(
         &mut self,
         panel_id: &str,
-        view: MarkdownView,
+        view: FileView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.files.prefs.markdown_view = view;
-        crate::files_store::save(&self.files.prefs);
-        self.set_file_panel_editing(panel_id, view == MarkdownView::Markdown, window, cx);
+        if let FileView::Markdown(preference) = view {
+            self.files.prefs.markdown_view = preference;
+            crate::files_store::save(&self.files.prefs);
+        }
+        let raw = matches!(
+            view,
+            FileView::Raw | FileView::Markdown(MarkdownView::Markdown)
+        );
+        self.set_file_panel_editing(panel_id, raw, window, cx);
     }
 
     /// The pencil or Done, from BearDock's bar, where there's no window to
@@ -2388,13 +2461,68 @@ impl SidePane {
                 self.reread_file(panel_id, cx);
             }
         }
-        self.ensure_edit_for(panel_id, window, cx);
+        self.prepare_file_editors(panel_id, window, cx);
         // The find bar stays, searching what shows now.
         if had_find {
             self.find_changed(panel_id, cx);
         }
         cx.refresh_windows();
         cx.notify();
+    }
+
+    // Set up the visible search target before carrying an open Find bar
+    // between Unified and Raw. Remote raw text stays in a read-only editor.
+    fn prepare_file_editors(
+        &mut self,
+        panel_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.file_panels.get(panel_id) else {
+            return;
+        };
+        let editing = meta.editing;
+        let path = &meta.path;
+        if let Some(open) = self
+            .files
+            .open
+            .get_mut(panel_id)
+            .filter(|f| f.path == *path)
+        {
+            if let FileBody::Text {
+                editor,
+                text,
+                language,
+                patch,
+            } = &mut open.body
+            {
+                if patch.is_some() && !editing {
+                    *editor = None;
+                } else if editor.is_none() && (patch.is_none() || meta.remote) {
+                    let (value, language) = (text.to_string(), *language);
+                    let made = cx.new(|cx| {
+                        // Reading: line numbers, so a line an agent names can
+                        // be found, but no folds or guides, and ⌘F left to
+                        // the pane's own find bar.
+                        let state = EditorState::new(window, cx)
+                            .soft_wrap(true)
+                            .line_number(true)
+                            .folding(false)
+                            .indent_guides(false)
+                            .searchable(false);
+                        match language {
+                            Some(language) => state.language(language),
+                            None => state,
+                        }
+                    });
+                    made.update(cx, |state, cx| state.set_value(value, window, cx));
+                    *editor = Some(made);
+                }
+            }
+        }
+        if editing {
+            self.ensure_edit_for(panel_id, window, cx);
+        }
     }
 
     /// The file's own text for a panel that's showing it, made once there's
@@ -2565,44 +2693,7 @@ impl SidePane {
         let path = &meta.path;
         let editing = meta.editing;
         let lines = meta.lines.map(|l| (l, meta.opened));
-        // A file's text that's waiting for its editor gets one now.
-        if let Some(open) = self
-            .files
-            .open
-            .get_mut(panel_id)
-            .filter(|f| f.path == *path)
-        {
-            if let FileBody::Text {
-                editor,
-                text,
-                language,
-            } = &mut open.body
-            {
-                if editor.is_none() {
-                    let (value, language) = (text.to_string(), *language);
-                    let made = cx.new(|cx| {
-                        // Reading: line numbers, so a line an agent names can
-                        // be found, but no folds or guides, and ⌘F left to
-                        // the pane's own find bar.
-                        let state = EditorState::new(window, cx)
-                            .soft_wrap(true)
-                            .line_number(true)
-                            .folding(false)
-                            .indent_guides(false)
-                            .searchable(false);
-                        match language {
-                            Some(language) => state.language(language),
-                            None => state,
-                        }
-                    });
-                    made.update(cx, |state, cx| state.set_value(value, window, cx));
-                    *editor = Some(made);
-                }
-            }
-        }
-        if editing {
-            self.ensure_edit_for(panel_id, window, cx);
-        }
+        self.prepare_file_editors(panel_id, window, cx);
         self.show_lines(panel_id, path, lines, window, cx);
         self.files.window = Some(window.window_handle());
         let focus = self
@@ -2855,6 +2946,9 @@ impl SidePane {
                     .size_full()
                     .into_any_element()
             }
+            FileBody::Text {
+                patch: Some(patch), ..
+            } if !editing => patch.render_patch(open.find.as_ref().map(|bar| &bar.finder), cx),
             FileBody::Text {
                 editor: Some(editor),
                 ..
@@ -3231,6 +3325,12 @@ impl SidePane {
                     "previewText".into(),
                     json!(text.chars().take(4000).collect::<String>()),
                 );
+            }
+            FileBody::Text {
+                patch: Some(patch), ..
+            } if !meta.editing => {
+                pane.insert("previewKind".into(), json!("patch"));
+                pane.insert("previewText".into(), json!(patch.visible_text(cx)));
             }
             FileBody::Text { text, language, .. } => {
                 pane.insert(
@@ -3734,12 +3834,18 @@ impl Threadbear {
             )
         };
         let mut row = h_flex().flex_none().items_center().pr(px(4.));
-        if offers_text {
-            if core::is_markdown(&path) {
+        let patch = side
+            .read(cx)
+            .files
+            .open
+            .get(panel)
+            .is_some_and(OpenFile::has_patch);
+        if offers_text || patch {
+            if core::is_markdown(&path) || patch {
                 let weak_side = side.downgrade();
                 let menu = side
                     .read(cx)
-                    .markdown_menu_for(panel, editing, p, cx, weak_side);
+                    .file_view_menu_for(panel, editing, p, weak_side);
                 row = row.child(menu);
             } else {
                 let (symbol, tip) = if editing {
@@ -4197,7 +4303,7 @@ pub(crate) fn preview_command(
             return Err("no Markdown file is open in the pane".into());
         }
         side.update(cx, |pane, cx| {
-            pane.pick_markdown_view_for(&id, view, window, cx)
+            pane.pick_file_view_for(&id, FileView::Markdown(view), window, cx)
         });
     } else if cmd["close"].as_bool() == Some(true) {
         if let Some(panel) = active_panel(side, cx) {

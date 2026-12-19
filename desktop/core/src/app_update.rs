@@ -805,9 +805,82 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
+/// Longer than any dictation, so a Voice Type that died mid-word, or whose
+/// pid has gone to another process, can't hold an update for good.
+pub const DICTATION_HOLD_MAX_SECONDS: i64 = 10 * 60;
+
+/// Whether Voice Type (Mike's dictation app, mikerosoft-tools/voice-type)
+/// is hearing or pasting words, from its `native-status.json`: it records,
+/// transcribes, then pastes into the app that was in front at key-down.
+/// Holding its key isn't input the idle clock sees, so a restart went in two
+/// seconds into a dictation and the paste went to the app that had quit
+/// (16 Dec 2026). Busy as its own `isBusy` says, only while its process
+/// lives (`alive`) and the file is under `DICTATION_HOLD_MAX_SECONDS` old,
+/// and for `AUTO_RESTART_IDLE_SECONDS` after it last changed (a dictation
+/// just pasted or given up), as the idle clock didn't see him talking.
+pub fn voice_type_busy(
+    status: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    alive: impl Fn(i32) -> bool,
+) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status) else {
+        return false;
+    };
+    let busy = matches!(v["state"].as_str(), Some("recording" | "finalising"))
+        || v["finalize_in_flight"].as_bool() == Some(true);
+    let Some(ago) = v["updated_at"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|at| (now - at.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 1000.)
+    else {
+        return false;
+    };
+    let pid = v["pid"]
+        .as_i64()
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|p| *p > 0);
+    // A clock put back makes the file look newer than it is.
+    let holds = ago > -AUTO_RESTART_IDLE_SECONDS
+        && if busy {
+            ago < DICTATION_HOLD_MAX_SECONDS as f64
+        } else {
+            ago < AUTO_RESTART_IDLE_SECONDS
+        };
+    holds && pid.is_some_and(alive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_type_mid_dictation_holds_a_restart_only_while_it_lives() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T07:20:10Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let status = |state: &str, in_flight: bool, at: &str| {
+            format!(
+                r#"{{"pid":4989,"state":"{state}","finalize_in_flight":{in_flight},"updated_at":"{at}"}}"#
+            )
+        };
+        let busy = |state: &str, in_flight: bool, at: &str, alive: bool| {
+            voice_type_busy(&status(state, in_flight, at), now, |_| alive)
+        };
+        // Updated 14 s ago, and 6 s ago.
+        let (talking, done) = ("2026-12-16T07:19:56.1+00:00", "2026-12-16T07:20:04Z");
+        assert!(busy("recording", false, talking, true));
+        assert!(busy("finalising", false, talking, true));
+        assert!(busy("idle", true, talking, true));
+        // Just finished: five seconds more, as the idle clock missed him talking.
+        assert!(busy("idle", false, "2026-12-16T07:20:08Z", true));
+        assert!(!busy("idle", false, done, true));
+        // Its process gone, or the file left from long ago.
+        assert!(!busy("recording", false, talking, false));
+        assert!(!busy("recording", false, "2026-12-16T07:05:00Z", true));
+        assert!(!busy("idle", false, "2026-12-16T08:20:00Z", true));
+        assert!(!voice_type_busy("not json", now, |_| true));
+        assert!(!voice_type_busy(r#"{"state":"recording"}"#, now, |_| true));
+    }
 
     // What the panel says of a failed build is the line that says why, not
     // the last line of the log (20 Nov 2026, a missing cargo).

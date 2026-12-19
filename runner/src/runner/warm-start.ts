@@ -141,7 +141,15 @@ export const warmStartPart = {
     const adapter = this.adapters[rec.provider]!;
     this.dropSpare();
     const relay = new RelaySink();
-    const session = adapter.start(opts, relay);
+    // The adapter requests its session's MCP servers synchronously, before
+    // the spare can be stored. Give it the same identity it will keep.
+    let session: AgentSession;
+    this.startingSpareId = rec.id;
+    try {
+      session = adapter.start(opts, relay);
+    } finally {
+      this.startingSpareId = undefined;
+    }
     const timer = setTimeout(() => {
       if (this.spare?.id === rec.id) this.dropSpare('unused');
     }, SPARE_MS);
