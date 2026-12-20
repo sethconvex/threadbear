@@ -155,7 +155,7 @@ private struct Pill: View {
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
                     Text("\(count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
-                        .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(store.needing.count + store.pulls.count > 0 ? Ink.orange : Ink.sky)).offset(x: 6, y: -4)
+                        .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(store.needing.count > 0 ? Ink.orange : Ink.sky)).offset(x: 6, y: -4)
                 }
             }
             if let words { Text(words).font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }
@@ -189,7 +189,7 @@ private struct Pill: View {
         .accessibilityLabel("\(store.needing.count) threads need you, \(store.finished.count) to read, \(store.working) working")
         .accessibilityAction { store.pressPill() }
     }
-    private var count: Int { store.look == .bear ? store.waiting : store.needing.count + store.pulls.count }
+    private var count: Int { store.look == .bear ? store.waiting : store.needing.count }
     private var hasMic: Bool {
         switch store.newTalk {
         case .listening: return true
@@ -397,7 +397,7 @@ private struct BackToList: View {
         Button { store.backToList() } label: {
             HStack(spacing: 4) {
                 Image(systemName: "chevron.left").font(.system(size: 9, weight: .bold))
-                Text(store.waiting > 1 ? "All \(store.waiting)" : "Close").font(Ink.font(12.5, .semibold))
+                Text(store.waiting > 1 ? "All \(store.waiting)" : store.waiting + store.pulls.count > 1 ? "Back" : "Close").font(Ink.font(12.5, .semibold))
             }.foregroundStyle(Ink.quiet).frame(height: 24).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -416,16 +416,18 @@ private extension ThreadRow {
 private struct PullRows: View {
     @ObservedObject var store: Store
     var only: PullRequest?
-    private static let few = 3
     var body: some View {
         if let only { if store.openPull == only.id { card(only) } else { row(only) } } else { all }
     }
     @ViewBuilder private var all: some View {
-        ForEach(store.pullsOpen ? store.pulls.prefix(10) : store.pulls.prefix(Self.few)) { p in
-            if store.openPull == p.id { card(p) } else { row(p) }
+        if !store.pulls.isEmpty {
+            HStack(spacing: 14) {
+                Quiet(store.pullsOpen ? "Hide pull requests" : store.pulls.count == 1 ? "1 pull request" : "\(store.pulls.count) pull requests") { store.pullsOpen.toggle() }
+                if store.pullsOpen { Quiet("Set all aside") { store.setAllAside() } }
+            }.padding(.horizontal, 12).pill("pulls", radius: 13)
         }
-        if store.pulls.count > Self.few {
-            Quiet(store.pullsOpen ? "Fewer pull requests" : "\(store.pulls.count - Self.few) more pull requests") { store.pullsOpen.toggle() }.padding(.horizontal, 12).pill("pulls", radius: 13)
+        ForEach(store.pulls.filter { store.pullsOpen || store.openPull == $0.id }) { p in
+            if store.openPull == p.id { card(p) } else { row(p) }
         }
     }
 
@@ -437,7 +439,7 @@ private struct PullRows: View {
     @Environment(\.look) private var look
     @ViewBuilder private func row(_ p: PullRequest) -> some View {
         if look == .bubbles { bubble(p) } else {
-            SlimLine(hovered: store.hovered == p.id, dot: Ink.orange, words: p.title, dim: false, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }, action: { store.picked = nil; store.openPull = p.id }) { badge(p) }
+            SlimLine(hovered: store.hovered == p.id, dot: nil, words: p.title, dim: false, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }, action: { store.picked = nil; store.openPull = p.id }) { badge(p) }
                 .pill(p.id, radius: 16)
                 .overlay(alignment: .topLeading) { if store.hovered == p.id { TitleTag(id: p.id, words: "\(p.verdict) · \(p.place)") } }
         }
@@ -456,13 +458,13 @@ private struct PullRows: View {
             }.buttonStyle(.plain)
             Cross("Set aside") { store.setAside(p) }
         }
-        .padding(4).pill(p.id, edge: Ink.orange.opacity(0.7))
+        .padding(4).pill(p.id, edge: .white.opacity(0.1))
     }
 
     @ViewBuilder private func card(_ p: PullRequest) -> some View {
         if look == .bear {
             VStack(alignment: .leading, spacing: 2) {
-                SlimLine(hovered: true, dot: Ink.orange, words: p.title, dim: false, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }, action: { store.backToList() }) { badge(p) }
+                SlimLine(hovered: true, dot: nil, words: p.title, dim: false, mic: nil, live: false, crossWords: "Set aside", cross: { store.setAside(p) }, action: { store.backToList() }) { badge(p) }
                 VStack(alignment: .leading, spacing: 9) {
                     actions(p)
                     HStack { BackToList(store: store); Spacer(minLength: 0) }
@@ -492,7 +494,7 @@ private struct PullRows: View {
             Text(p.title).font(Ink.font(15, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
             actions(p)
         }
-        .padding(13).frame(width: 400, alignment: .leading).pill(p.id, radius: 18, edge: Ink.orange, width: 2)
+        .padding(13).frame(width: 400, alignment: .leading).pill(p.id, radius: 18, edge: .white.opacity(0.25), width: 2)
     }
 }
 

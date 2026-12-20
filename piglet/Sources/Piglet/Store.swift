@@ -31,10 +31,10 @@ final class Store: ObservableObject {
     @Published var calendarOpen = false
     @Published var look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .bear { didSet { if !sample { UserDefaults.standard.set(look.rawValue, forKey: "look") } } }
     @Published var hovered: String?
-    @Published var listOpen = false { didSet { if !listOpen { restOpen = false } } }
+    @Published var listOpen = false { didSet { if !listOpen { restOpen = false; pullsOpen = false } } }
     @Published var answersOpen: Set<String> = []
     @Published private var popped: [String] = []
-    var waiting: Int { needing.count + finished.count + pulls.count }
+    var waiting: Int { needing.count + finished.count }
     var whileShut: [ThreadRow] { rows.filter { popped.contains($0.id) || $0.id == talk?.threadId } }
     func pressPill() {
         guard look == .bear else { return collapsed.toggle() }
@@ -42,7 +42,7 @@ final class Store: ObservableObject {
         picked = nil; openPull = nil; popped = []
         listOpen = !open
     }
-    func backToList() { picked = nil; openPull = nil; listOpen = waiting > 1 }
+    func backToList() { picked = nil; openPull = nil; listOpen = waiting + pulls.count > 1 }
     func pop(_ id: String) {
         guard !listOpen, openId == nil, openPull == nil, !popped.contains(id) else { return }
         popped.append(id)
@@ -232,6 +232,13 @@ final class Store: ObservableObject {
         let was = pulls
         pulls.removeAll { $0.id == p.id }
         say(p.reviewed ? "Back if it’s reviewed again" : "Back if you’re asked again") { [weak self] in self?.pullsAside[p.id] = nil; self?.pulls = was }
+    }
+    func setAllAside() {
+        let was = pulls, before = pullsAside
+        for p in was { pullsAside[p.id] = p.stamp }
+        pulls = []; pullsOpen = false
+        say("Each comes back if there’s a new request or review") { [weak self] in self?.pullsAside = before; self?.pulls = was }
+        refresh()
     }
     func startThread(on p: PullRequest) {
         openPull = nil

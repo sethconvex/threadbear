@@ -78,6 +78,7 @@ enum Pictures {
         shot("bear-2-popped-hover", dir) { $0.look = .bear; $0.pop("s1"); $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("bear-3-list", dir) { $0.look = .bear; $0.listOpen = true; $0.hovered = "s1"; $0.pose(talk: nil, meetings: [meetings[1]]) }
         for id in ["s1", "s9", "s7", "s3"] { shot("bear-4-card-\(id)", dir) { $0.look = .bear; $0.picked = id; $0.pose(talk: nil, meetings: [meetings[1]]) } }
+        shot("bear-6-pulls", dir) { $0.look = .bear; $0.listOpen = true; $0.pullsOpen = true; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("bear-5-pull", dir) { $0.look = .bear; $0.openPull = Samples.pulls[0].id; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("38-carry-on", dir) { s in s.picked = "s7"; let r = s.rows.first { $0.id == "s7" }!, next = s.answers["s7"]!.last!.reply.next; s.tick(next[0], r, one: false); s.tick(next[1], r, one: false); s.askAbout(next[2], r) }
         shot("39-ask-about", dir) { s in s.picked = "s1"; s.askAbout("Cards", s.rows.first { $0.id == "s1" }!) }

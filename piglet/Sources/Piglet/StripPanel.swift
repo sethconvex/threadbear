@@ -50,7 +50,7 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.growsInPlace() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.growsInPlace() && fine; fine = await self.pullsStayQuiet() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
     }
@@ -122,6 +122,22 @@ final class StripPanel: NSPanel {
         print("grows in place: \(stays && clear), line stays \(stays), name clear \(clear)", line ?? .zero, card ?? .zero, tag ?? .zero)
         store.backToList(); store.listOpen = false; await settle()
         return stays && clear
+    }
+
+    private func pullsStayQuiet() async -> Bool {
+        func drawn() -> Int { store.pulls.filter { shapes["hit:" + $0.id] != nil }.count }
+        let all = store.pulls.count, uncounted = store.waiting == store.needing.count + store.finished.count
+        store.look = .bear; store.listOpen = true; await settle()
+        let folded = drawn(), line = shapes["hit:pulls"] != nil
+        store.pullsOpen = true; await settle()
+        let open = drawn()
+        store.setAllAside(); await settle()
+        let gone = store.pulls.isEmpty && shapes["hit:pulls"] == nil
+        store.takeBack(); await settle()
+        let fine = all > 0 && uncounted && folded == 0 && line && open == all && gone && store.pulls.count == all
+        print("pull requests stay quiet: \(fine), folded \(folded), open \(open) of \(all), all aside \(gone), back \(store.pulls.count)")
+        store.listOpen = false; await settle()
+        return fine
     }
 
     private func snap(_ name: String) {

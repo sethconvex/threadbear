@@ -20,11 +20,11 @@ The next meeting's time sits in the top pill. Click it to open or put away the c
 
 Press ✕ on a meeting you're not going to, and the next one takes its place. It stays in your calendar.
 
-At rest Piglet is only the bear, with a count of what's waiting. A thread that starts needing you pops out beside it for a few seconds. If it asks you to choose, its choices are buttons right on that line. Point at a row to see which thread it's from. Click the bear for the list, and a row for its card, which grows down from that same line and takes the list's place. Click the bear again to put it all away. Right-click and choose Look, then Bubbles, to see every thread at once instead.
+At rest Piglet is only the bear, with a count of the threads that need you or have an answer to read. A thread that starts needing you pops out beside it for a few seconds. If it asks you to choose, its choices are buttons right on that line. Point at a row to see which thread it's from. Click the bear for the list, and a row for its card, which grows down from that same line and takes the list's place. Click the bear again to put it all away. Right-click and choose Look, then Bubbles, to see every thread at once instead.
 
 Once you leave a finished thread you opened, its answers count as read, in Threadbear too. Next time they're folded under "you've read", and only newer ones show.
 
-Pull requests waiting for your review, and reviews of your own, have rows too. One you archived in Threadbear stays away until you're asked again. Opening a row lets you start a thread that reviews it and posts nothing, or open it on GitHub.
+Pull requests waiting for your review, and reviews of your own, sit behind one line in the list. They never count on the bear, and Set all aside clears them until there's a new request or review. One you archived in Threadbear stays away until you're asked again. Opening a row lets you start a thread that reviews it and posts nothing, or open it on GitHub.
 
 Threadbear's runner opens Piglet when it starts, if it's in `~/Applications`. If you quit Piglet from its menu, it stays shut until you open it. Open it yourself the first time rather than from a thread: macOS passes a thread's environment on to the app, and Threadbear would then take your answers for that thread's.
 
