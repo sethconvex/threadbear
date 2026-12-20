@@ -50,7 +50,7 @@ final class StripPanel: NSPanel {
                 print("connection: \(self.store.connection), sample: \(self.store.sample)")
                 for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
                 guard self.shapes["grip"] != nil else { exit(1) }
-                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.growsInPlace() && fine; fine = await self.pullsStayQuiet() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
+                Task { var fine = true; if self.store.sample { fine = await self.micsStay(); fine = await self.tucksAway() && fine; fine = await self.growsInPlace() && fine; fine = await self.pullsStayQuiet() && fine; fine = await self.unsentCarriesOver() && fine; fine = await self.typingSends() && fine; fine = await self.pillStays() && fine }; exit(fine ? 0 : 1) }
             }
         }
     }
@@ -137,6 +137,31 @@ final class StripPanel: NSPanel {
         let fine = all > 0 && uncounted && folded == 0 && line && open == all && gone && store.pulls.count == all
         print("pull requests stay quiet: \(fine), folded \(folded), open \(open) of \(all), all aside \(gone), back \(store.pulls.count)")
         store.listOpen = false; await settle()
+        return fine
+    }
+
+    private func unsentCarriesOver() async -> Bool {
+        store.drafts["s2"] = "half a thought"; store.drafts["gone"] = "for a thread that left"
+        if let row = store.rows.first(where: { $0.id == "s9" }) { store.pickAsk(row.asks[0].options.first ?? "x", 0, row) }
+        store.picked = "s1"
+        store.pose(talk: .init(threadId: "s1", phase: .failed("It didn’t send.", words: "said out loud")))
+        await settle()
+        let free = store.busyWith, before = store.carried
+        let next = Store(client: nil, testing: true, liveCalendar: false)
+        next.look = .bear
+        if let data = try? JSONEncoder().encode(before), let c = try? JSONDecoder().decode(Store.Carried.self, from: data) { next.poseCarried(c) }
+        let same = next.carried == before && next.openId == "s1"
+        let words = next.draft("s1") == "said out loud" && next.draft("s2") == "half a thought" && next.draft("gone") == "for a thread that left"
+        let picks = next.rows.first { $0.id == "s9" }.map { !next.askPicks($0).isEmpty } == true
+        store.pose(talk: .init(threadId: "s1", phase: .sending("on its way")))
+        let holds = store.busyWith != nil
+        store.pose(talk: .init(threadId: Store.newThread, phase: .failed("It didn’t start.", words: "a new thread")))
+        let holdsNew = store.busyWith != nil
+        store.pose(talk: nil)
+        let fine = free == nil && same && words && picks && holds && holdsNew
+        print("unsent work carries over: \(fine), held up by \(free ?? "nothing"), same \(same), words \(words), picks \(picks), waits for a send \(holds), for a new thread \(holdsNew)")
+        store.poseCarried(.init(drafts: [:], picks: [:], ticks: [:], asking: [:], picked: nil, listOpen: false)); store.picked = nil
+        await settle()
         return fine
     }
 

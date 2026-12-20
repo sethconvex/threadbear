@@ -44,7 +44,7 @@ Right-click Piglet to turn off the offer, or the pausing.
 
 ## Updates
 
-Piglet looks at `piglet/` on the repo's local main once a minute. When the folder has changed, Piglet builds it in `~/Library/Caches/Piglet`, starts the new build with made-up threads to check it runs, and switches to it once you aren't using the strip. If the build fails, the running copy stays, and its right-click menu opens the log.
+Piglet looks at `piglet/` on the repo's local main once a minute. When the folder has changed, Piglet builds it in `~/Library/Caches/Piglet`, starts the new build with made-up threads to check it runs, and switches to it once you aren't using the strip. Replies you haven't sent and choices you've ticked come back after the switch. A call, a message on its way or something you can still undo holds it up, and the log says which. If the build fails, the running copy stays, and its right-click menu opens the log.
 
 `./build.sh` makes a copy beside the code that never updates itself, for trying a change.
 

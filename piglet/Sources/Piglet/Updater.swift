@@ -8,6 +8,7 @@ final class Updater {
     private var current: String
     private var ready: String?
     private var busy = false
+    private var waitingFor: String?
     private let store: Store
     private var timers: [Timer] = []
 
@@ -43,14 +44,25 @@ final class Updater {
     }
 
     private func switchIfIdle() {
-        guard ready != nil, !busy, store.idle else { return }
+        guard let ready, !busy else { return }
+        let reason = store.busyWith
+        if reason != waitingFor { waitingFor = reason; note(reason.map { "\(ready.prefix(9)) is ready, waiting for \($0)" } ?? "\(ready.prefix(9)) is ready, nothing in the way") }
+        guard reason == nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [script, "--swap", "\(ProcessInfo.processInfo.processIdentifier)"]
         p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return }
-        ready = nil
+        self.ready = nil
+        store.handOver()
         NSApp.terminate(nil)
+    }
+
+    private func note(_ words: String) {
+        guard let file = try? FileHandle(forWritingTo: Self.log) else { return }
+        defer { try? file.close() }
+        _ = try? file.seekToEnd()
+        try? file.write(contentsOf: Data("\(Date().formatted(.iso8601)) \(words)\n".utf8))
     }
 
     private nonisolated static func run(_ tool: String, _ args: [String]) async -> (Int32, String) {

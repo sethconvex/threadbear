@@ -67,7 +67,54 @@ final class Store: ObservableObject {
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue { if pointerInside { client?.hurry() } else { refresh() } } } }
 
-    var idle: Bool { talk == nil && !typing && drafts.keys.allSatisfy { draft($0).isEmpty } && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty || hasMarks($0) } }
+    /// What a restart would cut off. Anything merely unsent goes along in `carried`, or one forgotten draft would hold up every update.
+    var busyWith: String? {
+        switch talk?.phase {
+        case .listening, .transcribing, .confirming, .sending: return "a message on its way"
+        case .failed(_, .some, _) where failedWords == nil: return "a message that didn’t send"
+        default: break
+        }
+        if calls.busy { return "a call" }
+        if !calendar.declining.isEmpty { return "an invitation being declined" }
+        if undoFlash != nil { return "something you can still undo" }
+        if typing, Self.since(.keyDown) < 30 { return "typing" }
+        if pointerInside, Self.since(.mouseMoved) < 30 { return "the pointer" }
+        return nil
+    }
+    private static func since(_ event: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: event) }
+
+    struct Carried: Codable, Equatable {
+        var drafts: [String: String], picks: [String: [Int: [String]]], ticks: [String: [String]], asking: [String: [String]]
+        var picked: String?, listOpen: Bool
+    }
+    private var reopen: Carried?
+    /// A failed message as a draft for its thread. Nil when it can't be one: a new thread has no box, and picks are in the words already.
+    private var failedWords: (id: String, words: String)? {
+        guard let talk, talk.threadId != Self.newThread, case .failed(_, let words?, _) = talk.phase,
+              let row = rows.first(where: { $0.id == talk.threadId }), canTalk(row), askPicks(row).isEmpty, !hasMarks(row) else { return nil }
+        return (talk.threadId, words)
+    }
+    var carried: Carried {
+        var kept = drafts.filter { !draft($0.key).isEmpty }
+        if let f = failedWords { kept[f.id] = f.words.contains(draft(f.id)) ? f.words : withDraft(f.words, f.id) }
+        return Carried(drafts: kept, picks: picks, ticks: ticks, asking: asking, picked: openId, listOpen: listOpen)
+    }
+    func take(_ c: Carried) {
+        drafts = c.drafts; picks = c.picks; ticks = c.ticks; asking = c.asking
+        reopen = c
+    }
+    private func reopenCarried() {
+        guard let c = reopen else { return }
+        reopen = nil
+        listOpen = c.listOpen && !rows.isEmpty
+        if let id = c.picked, rows.contains(where: { $0.id == id }) { picked = id }
+    }
+    func handOver() { UserDefaults.standard.set(try? JSONEncoder().encode(carried), forKey: "carried") }
+    private func takeOver() {
+        guard let data = UserDefaults.standard.data(forKey: "carried") else { return }
+        UserDefaults.standard.removeObject(forKey: "carried")
+        if let c = try? JSONDecoder().decode(Carried.self, from: data) { take(c) }
+    }
 
     let voice = Voice()
     let calendar: CalendarSource
@@ -115,6 +162,7 @@ final class Store: ObservableObject {
         calendar = CalendarSource(live: liveCalendar)
         calls = CallNotes(live: client != nil && !testing)
         if !sample, !testing { setMedia(); startedByThread = ProcessInfo.processInfo.environment["THREADBEAR_THREAD_ID"]?.isEmpty == false }
+        if !sample, !testing { takeOver() }
         calendar.say = { [weak self] in self?.say($0) }
         calls.meetings = { [weak calendar] in calendar?.meetings ?? [] }
         calls.startThread = { [weak self] title, text in
@@ -150,6 +198,7 @@ final class Store: ObservableObject {
                 let list = try await client?.call("threads.list", ["include": ["inbox"]])["threads"] as? [Any] ?? []
                 threads = Dictionary(list.compactMap(ThreadRow.init).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 refresh()
+                reopenCarried()
                 fetchCards()
                 fetchPulls()
             } catch { connection = .down(error.localizedDescription) }
@@ -611,6 +660,7 @@ final class Store: ObservableObject {
     func takeBack() { let undo = undoFlash; flash = nil; undoFlash = nil; undo?() }
 
     func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
+    func poseCarried(_ c: Carried) { take(c); reopenCarried() }
     func poseOnly(_ row: ThreadRow) { threads = [row.id: row]; rows = []; talk = nil; refresh(); picked = row.id }
     func poseReply(_ id: String, _ text: String) { answers[id] = Exchange.waiting(in: [["type": "assistant.text", "text": text], ["type": "turn.completed", "seq": 1]], seenSeq: 0) }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
